@@ -16,6 +16,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from src.server.deps import _registry
 from src.server.routes.openai import router as openai_router
 from src.server.routes.openarc import router as openarc_router
+from src.server.routes.systemone import router as systemone_router
 
 logger = logging.getLogger(__name__)
 _access_logger = logging.getLogger("openarc.access")
@@ -135,3 +136,4 @@ async def readyz():
 
 app.include_router(openarc_router)
 app.include_router(openai_router)
+app.include_router(systemone_router)

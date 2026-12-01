@@ -97,6 +97,15 @@ If you need help converting a particular model join Discord and we can help you!
 | --- |
 | [Qwen3-Reranker-0.6B-fp16-ov](https://huggingface.co/OpenVINO/Qwen3-Reranker-0.6B-fp16-ov) |
 
+=== "Decision"
+
+Liquid AI's d1 decision models answer typed questions in one pass (`/v1/systemone`). They are exported with OpenArc's own script, which takes `--weight-format fp16`, `int8` or `int4`: see [Decision Models](system_one.md#export).
+
+| **Models** | **Inputs** |
+| --- | --- |
+| [LiquidAI/d1-2B](https://huggingface.co/LiquidAI/d1-2B) | text, JSON, pictures, video |
+| [LiquidAI/d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) | text, JSON, pictures, video, audio, spoken questions |
+
 === "Diffusion"
 
 | **Models** |

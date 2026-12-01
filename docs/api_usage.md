@@ -166,6 +166,10 @@ response = client.audio.speech.create(
 Path("speech.wav").write_bytes(response.content)
 ```
 
+## System One (d1)
+
+Liquid AI's d1 decision models answer named, typed questions about a state in one pass: `POST /v1/systemone` takes the Liquid API's request (`state`, `questions`, `images`, `audio`) and returns `{"model", "answers", "usage"}`. Every question type, media form and option is described on [Decision Models](system_one.md).
+
 ## Qwen3-ASR
 
 Qwen3-ASR long-form transcription — supports Qwen3-ASR-0.6B. Audio is chunked automatically at silence boundaries up to `max_chunk_sec` (default `30s`). This is not a hard limit; chunking happens dynamically based on the energy of the audio.

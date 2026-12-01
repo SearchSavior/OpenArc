@@ -1,0 +1,485 @@
+{
+ "model": "LiquidAI/d1-2B",
+ "revision": "a6bce774e6dde338dcc3036ceb5d91f78bf4c19e",
+ "dtype": "float32",
+ "cases": [
+  {
+   "request": {
+    "state": "I was charged twice and my parcel never arrived. Please refund one charge.",
+    "questions": {
+     "refund": {
+      "type": "noul",
+      "instructions": "Is the customer asking for a refund?"
+     },
+     "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+       "billing": "Charges, refunds, invoices",
+       "shipping": "Delivery and parcels",
+       "technical": "App or site faults"
+      }
+     },
+     "topics": {
+      "type": "choice",
+      "multiple": true,
+      "instructions": "Which topics does the message raise?",
+      "criteria": {
+       "billing": "Payments and charges",
+       "delivery": "Shipping and parcels",
+       "login": "Signing in to the account"
+      }
+     },
+     "urgency": {
+      "type": "score",
+      "instructions": "How urgent is this ticket?",
+      "criteria": [
+       "low",
+       "medium",
+       "high"
+      ]
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "refund": {
+      "type": "noul",
+      "noul": 0.9969030876175791
+     },
+     "team": {
+      "type": "choice",
+      "choice": "billing",
+      "confidence": 0.7103009499573093,
+      "probabilities": {
+       "billing": 0.7103009499573093,
+       "shipping": 0.24445500158388084,
+       "technical": 0.045244048458809805
+      }
+     },
+     "topics": {
+      "type": "choice",
+      "choices": [
+       "billing",
+       "delivery"
+      ],
+      "probabilities": {
+       "billing": 0.9430417739742627,
+       "delivery": 0.9678893962329417,
+       "login": 0.0
+      }
+     },
+     "urgency": {
+      "type": "score",
+      "score": 1.0,
+      "confidence": 0.6731796053723997,
+      "probabilities": {
+       "0": 0.2340129164873284,
+       "1": 0.6731796053723997,
+       "2": 0.09280747814027178
+      },
+      "legend": {
+       "0": "low",
+       "1": "medium",
+       "2": "high"
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 189,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "ACME SA\nInvoice 2026-117\nTotal due: 1 234,50 EUR\nPay before 03/04/2026 (day/month/year)",
+    "questions": {
+     "payee": {
+      "type": "text",
+      "instructions": "Who issued the invoice?"
+     },
+     "total": {
+      "type": "number",
+      "instructions": "How much is due?"
+     },
+     "due": {
+      "type": "date",
+      "instructions": "By when must it be paid?"
+     },
+     "vat": {
+      "type": "number",
+      "instructions": "How much VAT is charged?"
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "payee": {
+      "type": "text",
+      "text": "ACME SA",
+      "span": [
+       0,
+       7
+      ],
+      "found": 0.9973788775950928
+     },
+     "total": {
+      "type": "number",
+      "number": 1234.5,
+      "span": [
+       36,
+       48
+      ],
+      "found": 1.0,
+      "text": "1 234,50 EUR",
+      "unit": "EUR"
+     },
+     "due": {
+      "type": "date",
+      "date": "2026-04-03",
+      "span": [
+       60,
+       70
+      ],
+      "found": 1.0,
+      "text": "03/04/2026"
+     },
+     "vat": {
+      "type": "number",
+      "number": null,
+      "span": null,
+      "found": 0.0,
+      "text": null,
+      "unit": null
+     }
+    },
+    "usage": {
+     "input_tokens": 174,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": {
+     "customer": {
+      "name": "Rachel Kim",
+      "phone": "415-555-0142"
+     },
+     "message": "My card was charged 29,99 € twice on 12/03/2026."
+    },
+    "questions": {
+     "phone": {
+      "type": "text",
+      "instructions": "What is the customer's phone number?"
+     },
+     "amount": {
+      "type": "number",
+      "instructions": "How much was charged?"
+     },
+     "when": {
+      "type": "date",
+      "instructions": "When was the card charged?"
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "phone": {
+      "type": "text",
+      "text": "415-555-0142",
+      "span": [
+       58,
+       70
+      ],
+      "found": 0.9981579620309746,
+      "path": "/customer/phone"
+     },
+     "amount": {
+      "type": "number",
+      "number": 29.99,
+      "span": [
+       111,
+       118
+      ],
+      "found": 1.0,
+      "text": "29,99 €",
+      "path": "/message",
+      "unit": "€"
+     },
+     "when": {
+      "type": "date",
+      "date": null,
+      "span": [
+       128,
+       138
+      ],
+      "found": 1.0,
+      "text": "12/03/2026",
+      "path": "/message"
+     }
+    },
+    "usage": {
+     "input_tokens": 158,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "Where is my parcel? It was due Monday.",
+    "questions": {
+     "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+       "billing": "Charges, refunds, invoices",
+       "shipping": "Delivery and parcels",
+       "technical": "App or site faults"
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "team": {
+      "type": "choice",
+      "choice": "shipping",
+      "confidence": 0.9922901063481367,
+      "probabilities": {
+       "billing": 0.0017408753404193511,
+       "shipping": 0.9922901063481367,
+       "technical": 0.005969018311443919
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 59,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "The app crashes when I open settings.",
+    "questions": {
+     "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+       "billing": "Charges, refunds, invoices",
+       "shipping": "Delivery and parcels",
+       "technical": "App or site faults"
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "team": {
+      "type": "choice",
+      "choice": "technical",
+      "confidence": 0.9938538853379096,
+      "probabilities": {
+       "billing": 0.0025057219428961043,
+       "shipping": 0.0036403927191942906,
+       "technical": 0.9938538853379096
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 57,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": null,
+    "images": [
+     "@shapes.png"
+    ],
+    "questions": {
+     "red": {
+      "type": "number",
+      "instructions": "How many red circles are there?",
+      "range": [
+       0,
+       10
+      ],
+      "step": 1
+     },
+     "square": {
+      "type": "box",
+      "instructions": "Where is the blue square?"
+     },
+     "circles": {
+      "type": "boxes",
+      "instructions": "Every red circle."
+     },
+     "color": {
+      "type": "choice",
+      "instructions": "What color is the square?",
+      "criteria": {
+       "red": null,
+       "green": null,
+       "blue": null
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "red": {
+      "type": "number",
+      "number": 2.0,
+      "interval": [
+       2.0,
+       2.0
+      ],
+      "unit": null
+     },
+     "square": {
+      "type": "box",
+      "box": {
+       "top": 0.6900000000000001,
+       "bottom": 0.856,
+       "left": 0.46900000000000003,
+       "right": 0.595
+      },
+      "found": 1.0,
+      "confidence": 0.9974744551663177
+     },
+     "circles": {
+      "type": "boxes",
+      "boxes": [
+       {
+        "box": {
+         "top": 0.333,
+         "bottom": 0.671,
+         "left": 0.126,
+         "right": 0.377
+        },
+        "found": 1.0,
+        "confidence": 0.9958202716823407
+       },
+       {
+        "box": {
+         "top": 0.293,
+         "bottom": 0.546,
+         "left": 0.657,
+         "right": 0.846
+        },
+        "found": 0.9910618553479449,
+        "confidence": 0.9958202716823407
+       }
+      ],
+      "count": 2,
+      "at_least": false,
+      "presence": [
+       1.0,
+       0.9910618553479449,
+       0.0007156399042809933,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "color": {
+      "type": "choice",
+      "choice": "blue",
+      "confidence": 0.9997800932880774,
+      "probabilities": {
+       "red": 0.00012151668355850783,
+       "green": 9.839002836419935e-05,
+       "blue": 0.9997800932880774
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 876,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": null,
+    "videos": [
+     {
+      "frames": [
+       "@moving_square_0.png",
+       "@moving_square_1.png",
+       "@moving_square_2.png",
+       "@moving_square_3.png",
+       "@moving_square_4.png",
+       "@moving_square_5.png",
+       "@moving_square_6.png",
+       "@moving_square_7.png"
+      ],
+      "fps": 4
+     }
+    ],
+    "questions": {
+     "direction": {
+      "type": "choice",
+      "instructions": "Which way does the green square move?",
+      "criteria": {
+       "left": "To the left",
+       "right": "To the right",
+       "still": "It does not move"
+      }
+     },
+     "color": {
+      "type": "choice",
+      "instructions": "What color is the square?",
+      "criteria": {
+       "red": null,
+       "green": null,
+       "blue": null
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "direction": {
+      "type": "choice",
+      "choice": "right",
+      "confidence": 0.9535709229076664,
+      "probabilities": {
+       "left": 0.027473567978088424,
+       "right": 0.9535709229076664,
+       "still": 0.01895550911424519
+      }
+     },
+     "color": {
+      "type": "choice",
+      "choice": "green",
+      "confidence": 0.9991133444817519,
+      "probabilities": {
+       "red": 0.0003258985429805144,
+       "green": 0.9991133444817519,
+       "blue": 0.0005607569752674307
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 133,
+     "output_tokens": 0
+    }
+   }
+  }
+ ]
+}

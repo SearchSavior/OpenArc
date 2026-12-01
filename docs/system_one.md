@@ -1,0 +1,152 @@
+---
+icon: lucide/list-checks
+---
+
+# Decision Models (System One)
+
+Liquid AI's d1 models are **decision models**: named questions about a state (text, JSON, pictures, video, audio) go in, typed answers with calibrated probabilities come out, in one forward pass and with no generated tokens. OpenArc serves them on OpenVINO with its own pipeline, through the System One API.
+
+| Model | Inputs | Built on |
+| --- | --- | --- |
+| [d1-2B](https://huggingface.co/LiquidAI/d1-2B) | text, JSON, pictures, video | LFM3-VL-2B |
+| [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) | text, JSON, pictures, video, audio clips, spoken questions | LFM3-Omni-2B |
+
+Use them for any pipeline step that needs a decision: routing and triage, moderation, intent and topic classification, extraction from documents and forms, judging and reranking, visual inspection, call and voice-message routing. They are not chat models. The models are under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/d1-2B/blob/main/LICENSE).
+
+## Export
+
+The checkpoints load with their own model code, so the export runs once in an environment that code supports (transformers 5.20); serving needs none of it. `uv run --with` gives the export its own transformers without touching the project environment:
+
+```
+uv run --with "transformers==5.20.0" python -m src.engine.openvino.d1.export \
+  --model LiquidAI/d1-2B \
+  --output /mnt/models/d1-2B-int8 \
+  --weight-format int8 \
+  --trust-remote-code
+```
+
+| Flag | |
+| --- | --- |
+| `--model` | A Hub id (`LiquidAI/d1-2B`, `LiquidAI/d1-Omni-2B`) or a local checkpoint folder. |
+| `--weight-format` | `fp16`, `int8` (default) or `int4`. int4 applies to the language model, with its LM head and the other parts at int8. |
+| `--revision` | A branch, tag or commit of the checkpoint. |
+| `--group-size`, `--ratio`, `--sym` | int4 settings: weights per scale (64), share of layers at int4 (1.0), symmetric instead of asymmetric. |
+| `--fp32-trace` | Trace in fp32 instead of 16-bit: twice the memory. |
+
+The folder holds one IR per part (`openvino_text_embeddings_model`, `openvino_language_model`, `openvino_vision_embeddings_model`, and for d1-Omni `openvino_audio_encoder_model`), the tokenizer, configs, `calibration.json`, the license, and `openarc_d1.json`, a record of the export. An export takes 2 to 4 minutes and peaks under 6 GB of memory.
+
+## Serve
+
+```
+openarc add --model-name d1-2B --model-path /mnt/models/d1-2B-int8 --engine openvino --model-type d1 --device CPU
+openarc load d1-2B
+```
+
+See [Configuration](configure.md#d1-system-one) for the model's call defaults (`system_one_config`).
+
+## The API
+
+`POST /v1/systemone` takes the request of Liquid's hosted API (`/decisions/v1/systemone`) and of the llama.cpp server (`/v1/systemone`), and returns the same response.
+
+```python
+import requests
+
+response = requests.post("http://localhost:8000/v1/systemone", json={
+    "model": "d1-2B",
+    "state": "I was charged twice and my parcel never arrived. Please refund one charge.",
+    "questions": {
+        "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+        "team": {"type": "choice", "instructions": "Which team should handle this?",
+                 "criteria": {"billing": "Charges, refunds, invoices", "shipping": "Delivery and parcels",
+                              "technical": "App or site faults"}},
+        "topics": {"type": "choice", "multiple": True, "instructions": "Which topics does the message raise?",
+                   "criteria": {"billing": "Payments and charges", "delivery": "Shipping and parcels",
+                                "login": "Signing in to the account"}},
+        "urgency": {"type": "score", "instructions": "How urgent is this ticket?", "criteria": ["low", "medium", "high"]},
+    },
+})
+print(response.json())
+```
+
+```json
+{"model": "d1-2B",
+ "answers": {"refund": {"type": "noul", "noul": 0.997},
+             "team": {"type": "choice", "choice": "billing", "confidence": 0.71,
+                      "probabilities": {"billing": 0.71, "shipping": 0.24, "technical": 0.05}},
+             "topics": {"type": "choice", "choices": ["billing", "delivery"],
+                        "probabilities": {"billing": 0.95, "delivery": 0.97, "login": 0.0}},
+             "urgency": {"type": "score", "score": 1.0, "confidence": 0.67,
+                         "probabilities": {"0": 0.23, "1": 0.67, "2": 0.09},
+                         "legend": {"0": "low", "1": "medium", "2": "high"}}},
+ "usage": {"input_tokens": 189, "output_tokens": 0}}
+```
+
+### Request
+
+| Field | |
+| --- | --- |
+| `model` | The loaded model's name. |
+| `state` | A string, any JSON value, or `null` when the media are the whole state. |
+| `questions` | Named questions, `{name: question}`, answered together. |
+| `images` | Pictures: Base64 data URLs (`data:image/png;base64,...`) or `{"content_type", "base64"}` objects. JPEG, PNG, WebP. |
+| `audio` | Clips (d1-Omni): data URLs or objects. WAV, MP3, FLAC, OGG. |
+| `videos` | Videos: a file as a data URL (decoded with `ffmpeg`, which must be installed), or its frames: `{"frames": [pictures], "fps": 24}`. |
+| `files` | llama.cpp's media list: pictures, clips or videos, by content type. |
+| `score_readout`, `abstain_below`, `set_size` | Call options, below. Unset, the model's `system_one_config` applies. |
+
+The media head the state in this order: `images`, `videos`, `audio`, then `files`. Remote URLs and paths are refused: send the contents.
+
+### Question types
+
+| `type` | Question | Answer |
+| --- | --- | --- |
+| `noul` | Yes or no. Optional `criteria`: `{"true": "what yes means", "false": "what no means"}`. | `noul`: P(yes) |
+| `choice` | One of the options `criteria` names, `{name: description}` (a null description reads the name). | `choice`, `confidence`, `probabilities` |
+| `choice` with `multiple: true` | Any of the options. | `choices` (P(yes) of 0.5 or more), `probabilities` (each option's own P(yes)) |
+| `score` | One of 2 to 10 ordered levels, `criteria` lowest first. | `score` (the median level by default), `confidence`, `probabilities`, `legend` |
+| `text`, `number`, `date` | A value read from the state; `number` takes an optional `unit`. | The value (a number with its `unit`, a date in ISO 8601), `text` as written, `span`, `found` |
+| `number` with `range` | An estimate from `range: [low, high]`, `step` apart (at most 128 values). | `number` (the median), `interval` (p10, p90), `unit` |
+| `box` | Where one object is in the one picture. | `box` (`top`, `bottom`, `left`, `right` as fractions of the picture), `found`, `confidence` |
+| `boxes` | Every instance in the one picture: `max` reads at most that many (1 to 16, the default). | `boxes` (each `box`, `found`, `confidence`, by left edge then top), `count`, `at_least`, `presence` |
+
+- **Missing values:** a value or box is missing when `found` is under 0.5; its value, `text` and `span` are then null. A found value that cannot be parsed keeps its span with a null value: values are read as written, never converted (`4 %` is 4 with unit `%`).
+- **Spans** count Unicode code points of the state, end excluded. A JSON state is rendered with 2-space indentation, and a value read from it also has `path`, the [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901) of its string.
+- **Pictures for boxes:** a request with a `box` or `boxes` question has exactly one picture.
+- **Spoken questions** (d1-Omni): the instructions are a clip, `{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`.
+- `spans` is a hosted-API type the open models do not answer: it is refused with 422.
+
+Calibrate any decision threshold on data from your own use.
+
+### Options
+
+| Option | |
+| --- | --- |
+| `score_readout` | A score's answer: `median` (default, the first level whose cumulative probability reaches one half), `mean` (the expected level, unrounded) or `argmax`. |
+| `abstain_below` | A choice with an explicit "I don't know" option picks it when the best other option holds less than this share of the other options' probability. Off by default. |
+| `set_size` | Questions read together after a state in one pass: the model's trained size (16) by default. Larger is faster and costs some accuracy on text. |
+
+### Batch
+
+`POST /v1/systemone/batch` answers many requests in one call, in shared passes:
+
+```json
+{"model": "d1-2B", "requests": [{"state": "...", "questions": {...}}, {"state": "...", "questions": {...}}]}
+```
+
+It returns `{"model", "responses": [{"answers", "usage"}, ...]}` in order. Separate calls that arrive while the model is busy are also answered together, each failing alone if its request is bad.
+
+### Errors
+
+| Status | When |
+| --- | --- |
+| 422 | The request does not fit the schema: an unknown type, a missing field, a range without low < high, a step that does not divide the range. |
+| 400 | The model cannot answer it: no picture (or several) for a box question, `max` past 16, audio for d1-2B, an unreadable picture or clip, a state past the context. |
+| 404 | The model is not loaded. |
+
+## Performance
+
+<!-- bench -->
+
+## How it works
+
+Each request is rendered as d1 renders it: the media's placeholder tokens, the state, then up to `set_size` questions packed after it, each ending at its answer slots. One stateless pass of the language model reads the batch, under d1's "set" attention: on the full-attention layers the state and every question read each other both ways and a question never sees another, while the sliding-window and convolution layers stay causal. Option answers are a softmax over their options' tokens at their slot, through the checkpoint's calibrated temperature; reads point at the state's tokens from a start and an end slot; boxes read a presence and four edge distributions. The prompt protocol and answer rules follow Liquid AI's d1 model code, which OpenArc's tests check against at pinned revisions.

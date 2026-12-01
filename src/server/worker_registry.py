@@ -19,6 +19,7 @@ from src.engine.openvino.qwen3_tts.qwen3_tts import OVQwen3TTS
 from src.engine.optimum.optimum_emb import Optimum_EMB
 from src.engine.optimum.optimum_rr import Optimum_RR
 from src.engine.ov_genai.diffusion import GenerationCancelled, OVGenAI_Diffusion
+from src.engine.openvino.d1.d1 import OVD1
 
 from src.server.schemas.modeling.contract_kokoro import OV_KokoroGenConfig
 from src.server.schemas.modeling.contract_qwen3asr import OV_Qwen3ASRGenConfig
@@ -28,6 +29,7 @@ from src.server.schemas.modeling.contract_whisper import OVGenAI_WhisperGenConfi
 from src.server.schemas.modeling.contract_optimum_emb import PreTrainedTokenizerConfig
 from src.server.schemas.modeling.contract_optimum_rerank import RerankerConfig
 from src.server.schemas.modeling.contract_ovgenai_diffusion import OVGenAI_DiffusionGenConfig
+from src.server.schemas.modeling.contract_d1 import SystemOneBatchRequest
 from src.server.model_registry import ModelRecord, ModelRegistry
 from src.server.schemas.registration import ModelType
 
@@ -70,6 +72,7 @@ class WorkerPacket:
         OV_Qwen3TTSGenConfig,
         PreTrainedTokenizerConfig,
         OVGenAI_DiffusionGenConfig,
+        SystemOneBatchRequest,
     ]
     response: Optional[str] = None
     metrics: Optional[Dict[str, Any]] = None
@@ -442,6 +445,24 @@ class InferWorker:
 
         return packet
 
+    @staticmethod
+    async def infer_d1(packets: List[WorkerPacket], d1_model: OVD1) -> List[WorkerPacket]:
+        """Answer several System One calls in shared passes. A call with a bad request fails alone
+        (request_error); an engine failure fails them all and unloads the model."""
+        try:
+            results = await d1_model.serve_async([packet.gen_config for packet in packets])
+            for packet, result in zip(packets, results):
+                if isinstance(result, ValueError):
+                    logger.info(f"System One request rejected: {result}")
+                    packet.request_error = result
+                else:
+                    packet.response, packet.metrics = result["responses"], result["metrics"]
+        except Exception as e:
+            logger.error("d1 inference failed!", exc_info=True)
+            for packet in packets:
+                _mark_inference_error(packet, e)
+        return packets
+
 class QueueWorker:
     """
     Manages inference worker loops for consuming and processing packets from model queues.
@@ -632,6 +653,37 @@ class QueueWorker:
                 break
             model_queue.task_done()
 
+    # System One calls waiting together are answered in one engine call (shared forward passes)
+    D1_MAX_CALLS = 64
+
+    @staticmethod
+    async def queue_worker_d1(model_name: str, model_queue: asyncio.Queue, d1_model: OVD1, registry: ModelRegistry):
+        """d1 worker: takes a call, then every call already waiting (up to D1_MAX_CALLS), and answers them
+        together."""
+        logger.info(f"[d1 Worker: {model_name}] Started, waiting for packets...")
+        stop = False
+        while not stop:
+            packet = await model_queue.get()
+            if packet is None:
+                break
+            packets = [packet]
+            while len(packets) < QueueWorker.D1_MAX_CALLS and not model_queue.empty():
+                waiting = model_queue.get_nowait()
+                if waiting is None:
+                    stop = True
+                    break
+                packets.append(waiting)
+            completed = await InferWorker.infer_d1(packets, d1_model)
+            for packet in completed:
+                if stop and packet.error is not None:  # the model is already being unloaded: fail the call only
+                    if packet.result_future is not None and not packet.result_future.done():
+                        packet.result_future.set_exception(packet.error)
+                elif _commit_completed_packet(packet, packet, model_name, registry):
+                    stop = True
+            for _ in packets:
+                model_queue.task_done()
+        logger.info(f"[d1 Worker: {model_name}] Stopped.")
+
 class WorkerRegistry:
     """
     Central orchestrator for managing per-model inference workers and request routing.
@@ -674,6 +726,9 @@ class WorkerRegistry:
 
         self._model_queues_diffusion: Dict[str, asyncio.Queue] = {}
         self._model_tasks_diffusion: Dict[str, asyncio.Task] = {}
+
+        self._model_queues_d1: Dict[str, asyncio.Queue] = {}
+        self._model_tasks_d1: Dict[str, asyncio.Task] = {}
 
         self._lock = asyncio.Lock()
 
@@ -770,6 +825,13 @@ class WorkerRegistry:
                     self._model_queues_diffusion[record.model_name] = q
                     task = asyncio.create_task(QueueWorker.queue_worker_diffusion(record.model_name, q, instance, self._model_registry))
                     self._model_tasks_diffusion[record.model_name] = task
+
+            elif mt == ModelType.D1 and isinstance(instance, OVD1):
+                if record.model_name not in self._model_queues_d1:
+                    q = asyncio.Queue()
+                    self._model_queues_d1[record.model_name] = q
+                    task = asyncio.create_task(QueueWorker.queue_worker_d1(record.model_name, q, instance, self._model_registry))
+                    self._model_tasks_d1[record.model_name] = task
             else:
                 logger.info(f"[WorkerRegistry] Model type/instance mismatch for {record.model_name}: {record.model_type}, {type(instance)}")
 
@@ -847,6 +909,14 @@ class WorkerRegistry:
             if t is not None and not t.done():
                 t.cancel()
 
+            # Try d1 dicts
+            q = self._model_queues_d1.pop(record.model_name, None)
+            t = self._model_tasks_d1.pop(record.model_name, None)
+            if q is not None:
+                await q.put(None)
+            if t is not None and not t.done():
+                t.cancel()
+
     def _get_model_queue(self, model_name: str) -> asyncio.Queue:
         q = self._model_queues_llm.get(model_name)
         if q is not None:
@@ -897,6 +967,12 @@ class WorkerRegistry:
         if q is not None:
             return q
         raise ValueError(f"Diffusion model '{model_name}' is not loaded or no worker is available")
+
+    def _get_d1_queue(self, model_name: str) -> asyncio.Queue:
+        q = self._model_queues_d1.get(model_name)
+        if q is not None:
+            return q
+        raise ValueError(f"d1 model '{model_name}' is not loaded or no worker is available")
 
     async def generate(self, model_name: str, gen_config: OVGenAI_GenConfig) -> Dict[str, Any]:
         """Generate text without streaming."""
@@ -1192,3 +1268,19 @@ class WorkerRegistry:
 
         # infer_diffusion guarantees a list; None only on error paths, which raise.
         return {"images": completed.response or [], "metrics": completed.metrics or {}}
+
+    async def system_one(self, model_name: str, call: SystemOneBatchRequest) -> Dict[str, Any]:
+        """Answer a System One call (one or more requests) with a loaded d1 model.
+
+        Returns {"responses": [{"answers": ..., "usage": ...}, ...], "metrics": {...}}.
+        """
+        result_future: asyncio.Future[WorkerPacket] = asyncio.get_running_loop().create_future()
+        packet = WorkerPacket(
+            request_id=uuid.uuid4().hex,
+            id_model=model_name,
+            gen_config=call,
+            result_future=result_future,
+        )
+        await self._get_d1_queue(model_name).put(packet)
+        completed = await result_future
+        return {"responses": completed.response, "metrics": completed.metrics or {}}

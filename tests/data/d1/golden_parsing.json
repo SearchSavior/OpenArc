@@ -1,0 +1,595 @@
+{
+"numbers": [
+{
+"text": "1 234,50 EUR",
+"context": "Total due: 1 234,50 EUR",
+"unit": null,
+"number": 1234.5,
+"written_unit": "EUR"
+},
+{
+"text": "1,234.50",
+"context": "",
+"unit": null,
+"number": 1234.5,
+"written_unit": null
+},
+{
+"text": "1.234,50",
+"context": "",
+"unit": null,
+"number": 1234.5,
+"written_unit": null
+},
+{
+"text": "1,250",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "1,250",
+"context": "Price $3.99 and $12.50",
+"unit": null,
+"number": 1250,
+"written_unit": null
+},
+{
+"text": "1,250",
+"context": "Prix: 12,50 €",
+"unit": null,
+"number": 1.25,
+"written_unit": null
+},
+{
+"text": "1.250",
+"context": "locale: de",
+"unit": null,
+"number": 1250,
+"written_unit": null
+},
+{
+"text": "€1,250",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": "€"
+},
+{
+"text": "$1,250",
+"context": "",
+"unit": null,
+"number": 1250,
+"written_unit": "$"
+},
+{
+"text": "12,50",
+"context": "",
+"unit": null,
+"number": 12.5,
+"written_unit": null
+},
+{
+"text": "12.5%",
+"context": "",
+"unit": null,
+"number": 12.5,
+"written_unit": "%"
+},
+{
+"text": "4 %",
+"context": "",
+"unit": null,
+"number": 4,
+"written_unit": "%"
+},
+{
+"text": "-42",
+"context": "",
+"unit": null,
+"number": -42,
+"written_unit": null
+},
+{
+"text": "(1,000.00)",
+"context": "",
+"unit": null,
+"number": -1000,
+"written_unit": null
+},
+{
+"text": "-(5)",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "+7",
+"context": "",
+"unit": null,
+"number": 7,
+"written_unit": null
+},
+{
+"text": "3k",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "3k",
+"context": "revenue was strong",
+"unit": null,
+"number": 3000,
+"written_unit": null
+},
+{
+"text": "$3k",
+"context": "",
+"unit": null,
+"number": 3000,
+"written_unit": "$"
+},
+{
+"text": "2.5 million",
+"context": "",
+"unit": null,
+"number": 2500000,
+"written_unit": null
+},
+{
+"text": "1,5 Mio",
+"context": "",
+"unit": null,
+"number": 1500000,
+"written_unit": null
+},
+{
+"text": "12 crore",
+"context": "",
+"unit": null,
+"number": 120000000,
+"written_unit": null
+},
+{
+"text": "₹12,34,567",
+"context": "",
+"unit": null,
+"number": 1234567,
+"written_unit": "₹"
+},
+{
+"text": "12,34,567",
+"context": "salary in INR",
+"unit": null,
+"number": 1234567,
+"written_unit": null
+},
+{
+"text": "1.234.567",
+"context": "",
+"unit": null,
+"number": 1234567,
+"written_unit": null
+},
+{
+"text": "1,234,567",
+"context": "",
+"unit": null,
+"number": 1234567,
+"written_unit": null
+},
+{
+"text": "1 234 567",
+"context": "",
+"unit": null,
+"number": 1234567,
+"written_unit": null
+},
+{
+"text": "1'234.50",
+"context": "CHF",
+"unit": null,
+"number": 1234.5,
+"written_unit": null
+},
+{
+"text": "¥1,200",
+"context": "",
+"unit": null,
+"number": 1200,
+"written_unit": "¥"
+},
+{
+"text": "¥1.200",
+"context": "",
+"unit": null,
+"number": 1200,
+"written_unit": "¥"
+},
+{
+"text": "R$ 1.200,50",
+"context": "",
+"unit": null,
+"number": 1200.5,
+"written_unit": "R$"
+},
+{
+"text": "zł 99,99",
+"context": "",
+"unit": null,
+"number": 99.99,
+"written_unit": "zł"
+},
+{
+"text": "3 Billion",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "3 billion",
+"context": "",
+"unit": null,
+"number": 3000000000,
+"written_unit": null
+},
+{
+"text": "five",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "12abc",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "1.2.3",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "0,5",
+"context": "",
+"unit": null,
+"number": 0.5,
+"written_unit": null
+},
+{
+"text": "1,23",
+"context": "",
+"unit": null,
+"number": 1.23,
+"written_unit": null
+},
+{
+"text": "100",
+"context": "",
+"unit": "EUR",
+"number": 100,
+"written_unit": null
+},
+{
+"text": "1,250",
+"context": "",
+"unit": "$",
+"number": 1250,
+"written_unit": null
+},
+{
+"text": "1.5bn",
+"context": "price list",
+"unit": null,
+"number": 1500000000,
+"written_unit": null
+},
+{
+"text": "7m",
+"context": "",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "1 000,5",
+"context": "",
+"unit": null,
+"number": 1000.5,
+"written_unit": null
+},
+{
+"text": "−3,2",
+"context": "",
+"unit": null,
+"number": -3.2,
+"written_unit": null
+},
+{
+"text": "1 234",
+"context": "",
+"unit": null,
+"number": 1234,
+"written_unit": null
+},
+{
+"text": "12 000 €",
+"context": "",
+"unit": null,
+"number": 12000,
+"written_unit": "€"
+},
+{
+"text": "1.000",
+"context": "<?xml version=\"1.0\"?> amount",
+"unit": null,
+"number": null,
+"written_unit": null
+},
+{
+"text": "2,000.5",
+"context": "lang=fr",
+"unit": null,
+"number": 2000.5,
+"written_unit": null
+},
+{
+"text": "30 тыс",
+"context": "",
+"unit": null,
+"number": 30000,
+"written_unit": null
+},
+{
+"text": "1,000",
+"context": "locale: en-us",
+"unit": null,
+"number": 1000,
+"written_unit": null
+}
+],
+"dates": [
+{
+"text": "03/04/2026",
+"context": "Pay before 03/04/2026 (day/month/year)",
+"date": [
+"2026-04-03",
+false
+]
+},
+{
+"text": "03/04/2026",
+"context": "",
+"date": [
+null,
+true
+]
+},
+{
+"text": "13/04/2026",
+"context": "",
+"date": [
+"2026-04-13",
+false
+]
+},
+{
+"text": "04/13/2026",
+"context": "",
+"date": [
+"2026-04-13",
+false
+]
+},
+{
+"text": "03/04/2026",
+"context": "Issued 25/12/2025",
+"date": [
+"2026-04-03",
+false
+]
+},
+{
+"text": "03/04/2026",
+"context": "issued 12/25/2025",
+"date": [
+"2026-03-04",
+false
+]
+},
+{
+"text": "03/04/2026",
+"context": "locale: en-US",
+"date": [
+"2026-03-04",
+false
+]
+},
+{
+"text": "03/04/2026",
+"context": "langue: fr",
+"date": [
+"2026-04-03",
+false
+]
+},
+{
+"text": "2026-04-03",
+"context": "",
+"date": [
+"2026-04-03",
+false
+]
+},
+{
+"text": "2026.4.3",
+"context": "",
+"date": [
+null,
+false
+]
+},
+{
+"text": "3.4.26",
+"context": "Issued 25.12.2025",
+"date": [
+"2026-04-03",
+false
+]
+},
+{
+"text": "3.4.26",
+"context": "",
+"date": [
+null,
+false
+]
+},
+{
+"text": "20 octobre 2026",
+"context": "",
+"date": [
+"2026-10-20",
+false
+]
+},
+{
+"text": "Oct 20th, 2026",
+"context": "",
+"date": [
+"2026-10-20",
+false
+]
+},
+{
+"text": "Tue, 20 Oct 2026",
+"context": "",
+"date": [
+"2026-10-20",
+false
+]
+},
+{
+"text": "segunda-feira, 20 de outubro de 2026",
+"context": "",
+"date": [
+"2026-10-20",
+false
+]
+},
+{
+"text": "2026年10月20日",
+"context": "",
+"date": [
+"2026-10-20",
+false
+]
+},
+{
+"text": "2026년 10월 20일",
+"context": "",
+"date": [
+"2026-10-20",
+false
+]
+},
+{
+"text": "20 мая 2026",
+"context": "",
+"date": [
+"2026-05-20",
+false
+]
+},
+{
+"text": "2026-04-03T14:30",
+"context": "",
+"date": [
+"2026-04-03T14:30:00",
+false
+]
+},
+{
+"text": "2026-04-03 9:05:00Z",
+"context": "",
+"date": [
+"2026-04-03T09:05:00+00:00",
+false
+]
+},
+{
+"text": "31/02/2026",
+"context": "",
+"date": [
+null,
+false
+]
+},
+{
+"text": "next Tuesday",
+"context": "",
+"date": [
+null,
+false
+]
+},
+{
+"text": "2026-13-01",
+"context": "",
+"date": [
+null,
+false
+]
+},
+{
+"text": "15 de março de 2026",
+"context": "",
+"date": [
+"2026-03-15",
+false
+]
+},
+{
+"text": "1. Mai 2026",
+"context": "",
+"date": [
+"2026-05-01",
+false
+]
+},
+{
+"text": "Sept 3 2026",
+"context": "",
+"date": [
+"2026-09-03",
+false
+]
+},
+{
+"text": "03-04-2026",
+"context": "mm/dd/yyyy",
+"date": [
+"2026-03-04",
+false
+]
+},
+{
+"text": "3/4/26",
+"context": "on 20 octobre 2026 and",
+"date": [
+null,
+true
+]
+}
+]
+}

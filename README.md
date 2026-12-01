@@ -53,6 +53,7 @@ Thanks to everyone on Discord for their continued support!
       - `/v1/audio/speech`: `kokoro` only       
       - `/v1/embeddings`: `qwen3-embedding` #33 by @mwrothbe
       - `/v1/rerank`: `qwen3-reranker` #39 by @mwrothbe
+  - System One API for Liquid AI's d1 decision models: `/v1/systemone` (`d1`)
   - `jinja` templating with `AutoTokenizers`
   - OpenAI Compatible tool and reasoning parsing
   - Fully async multi engine, multi task architecture
@@ -70,6 +71,7 @@ Thanks to everyone on Discord for their continued support!
   - More OpenVINO [examples](examples/)
   - OpenVINO implementation of [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)
   - OpenVINO implementation of Qwen3-TTS and Qwen3-ASR
+  - OpenVINO implementation of Liquid AI's [d1-2B](https://huggingface.co/LiquidAI/d1-2B) and [d1-Omni-2B](https://huggingface.co/LiquidAI/d1-Omni-2B) decision models
   
 
 > [!NOTE] 

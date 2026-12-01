@@ -35,7 +35,8 @@ class ModelType(str, Enum):
     - qwen3_tts_voice_clone: Qwen3-TTS cloning a reference audio
     - emb: Text-to-vector models
     - rerank: Reranker models
-    - diffusion: Text-to-image diffusion models"""
+    - diffusion: Text-to-image diffusion models
+    - d1: Liquid AI d1 decision models (System One API)"""
 
     LLM = "llm"
     VLM = "vlm"
@@ -48,6 +49,7 @@ class ModelType(str, Enum):
     EMB = "emb"
     RERANK = "rerank"
     DIFFUSION = "diffusion"
+    D1 = "d1"
 
 
 class EngineType(str, Enum):

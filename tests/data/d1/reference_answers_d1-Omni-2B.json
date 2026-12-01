@@ -1,0 +1,668 @@
+{
+ "model": "LiquidAI/d1-Omni-2B",
+ "revision": "51918b53052eacfd24062f99f13556c3c56fcf63",
+ "dtype": "float32",
+ "cases": [
+  {
+   "request": {
+    "state": "I was charged twice and my parcel never arrived. Please refund one charge.",
+    "questions": {
+     "refund": {
+      "type": "noul",
+      "instructions": "Is the customer asking for a refund?"
+     },
+     "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+       "billing": "Charges, refunds, invoices",
+       "shipping": "Delivery and parcels",
+       "technical": "App or site faults"
+      }
+     },
+     "topics": {
+      "type": "choice",
+      "multiple": true,
+      "instructions": "Which topics does the message raise?",
+      "criteria": {
+       "billing": "Payments and charges",
+       "delivery": "Shipping and parcels",
+       "login": "Signing in to the account"
+      }
+     },
+     "urgency": {
+      "type": "score",
+      "instructions": "How urgent is this ticket?",
+      "criteria": [
+       "low",
+       "medium",
+       "high"
+      ]
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "refund": {
+      "type": "noul",
+      "noul": 0.942477925193596
+     },
+     "team": {
+      "type": "choice",
+      "choice": "billing",
+      "confidence": 0.50499419347707,
+      "probabilities": {
+       "billing": 0.50499419347707,
+       "shipping": 0.4778628445842489,
+       "technical": 0.01714296193868123
+      }
+     },
+     "topics": {
+      "type": "choice",
+      "choices": [
+       "billing",
+       "delivery"
+      ],
+      "probabilities": {
+       "billing": 0.8708977504830864,
+       "delivery": 0.8918918918918919,
+       "login": 9.286275480172476e-06
+      }
+     },
+     "urgency": {
+      "type": "score",
+      "score": 1.0,
+      "confidence": 0.6248619007054976,
+      "probabilities": {
+       "0": 0.0702626316102375,
+       "1": 0.6248619007054976,
+       "2": 0.30487546768426493
+      },
+      "legend": {
+       "0": "low",
+       "1": "medium",
+       "2": "high"
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 189,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "ACME SA\nInvoice 2026-117\nTotal due: 1 234,50 EUR\nPay before 03/04/2026 (day/month/year)",
+    "questions": {
+     "payee": {
+      "type": "text",
+      "instructions": "Who issued the invoice?"
+     },
+     "total": {
+      "type": "number",
+      "instructions": "How much is due?"
+     },
+     "due": {
+      "type": "date",
+      "instructions": "By when must it be paid?"
+     },
+     "vat": {
+      "type": "number",
+      "instructions": "How much VAT is charged?"
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "payee": {
+      "type": "text",
+      "text": "ACME SA",
+      "span": [
+       0,
+       7
+      ],
+      "found": 0.9903480251468987
+     },
+     "total": {
+      "type": "number",
+      "number": 1234.5,
+      "span": [
+       36,
+       48
+      ],
+      "found": 1.0,
+      "text": "1 234,50 EUR",
+      "unit": "EUR"
+     },
+     "due": {
+      "type": "date",
+      "date": "2026-04-03",
+      "span": [
+       60,
+       70
+      ],
+      "found": 1.0,
+      "text": "03/04/2026"
+     },
+     "vat": {
+      "type": "number",
+      "number": null,
+      "span": null,
+      "found": 0.0,
+      "text": null,
+      "unit": null
+     }
+    },
+    "usage": {
+     "input_tokens": 174,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": {
+     "customer": {
+      "name": "Rachel Kim",
+      "phone": "415-555-0142"
+     },
+     "message": "My card was charged 29,99 € twice on 12/03/2026."
+    },
+    "questions": {
+     "phone": {
+      "type": "text",
+      "instructions": "What is the customer's phone number?"
+     },
+     "amount": {
+      "type": "number",
+      "instructions": "How much was charged?"
+     },
+     "when": {
+      "type": "date",
+      "instructions": "When was the card charged?"
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "phone": {
+      "type": "text",
+      "text": "415-555-0142",
+      "span": [
+       58,
+       70
+      ],
+      "found": 0.9991627934384493,
+      "path": "/customer/phone"
+     },
+     "amount": {
+      "type": "number",
+      "number": 29.99,
+      "span": [
+       111,
+       118
+      ],
+      "found": 1.0,
+      "text": "29,99 €",
+      "path": "/message",
+      "unit": "€"
+     },
+     "when": {
+      "type": "date",
+      "date": null,
+      "span": [
+       128,
+       138
+      ],
+      "found": 1.0,
+      "text": "12/03/2026",
+      "path": "/message"
+     }
+    },
+    "usage": {
+     "input_tokens": 158,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "Where is my parcel? It was due Monday.",
+    "questions": {
+     "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+       "billing": "Charges, refunds, invoices",
+       "shipping": "Delivery and parcels",
+       "technical": "App or site faults"
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "team": {
+      "type": "choice",
+      "choice": "shipping",
+      "confidence": 0.9880820308092176,
+      "probabilities": {
+       "billing": 0.004900347135579658,
+       "shipping": 0.9880820308092176,
+       "technical": 0.00701762205520277
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 59,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "The app crashes when I open settings.",
+    "questions": {
+     "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+       "billing": "Charges, refunds, invoices",
+       "shipping": "Delivery and parcels",
+       "technical": "App or site faults"
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "team": {
+      "type": "choice",
+      "choice": "technical",
+      "confidence": 0.9802903461831307,
+      "probabilities": {
+       "billing": 0.009665269370910862,
+       "shipping": 0.010044384445958494,
+       "technical": 0.9802903461831307
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 57,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": null,
+    "images": [
+     "@shapes.png"
+    ],
+    "questions": {
+     "red": {
+      "type": "number",
+      "instructions": "How many red circles are there?",
+      "range": [
+       0,
+       10
+      ],
+      "step": 1
+     },
+     "square": {
+      "type": "box",
+      "instructions": "Where is the blue square?"
+     },
+     "circles": {
+      "type": "boxes",
+      "instructions": "Every red circle."
+     },
+     "color": {
+      "type": "choice",
+      "instructions": "What color is the square?",
+      "criteria": {
+       "red": null,
+       "green": null,
+       "blue": null
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "red": {
+      "type": "number",
+      "number": 2.0,
+      "interval": [
+       2.0,
+       2.0
+      ],
+      "unit": null
+     },
+     "square": {
+      "type": "box",
+      "box": {
+       "top": 0.6920000000000001,
+       "bottom": 0.857,
+       "left": 0.459,
+       "right": 0.602
+      },
+      "found": 1.0,
+      "confidence": 0.936923076923077
+     },
+     "circles": {
+      "type": "boxes",
+      "boxes": [
+       {
+        "box": {
+         "top": 0.34400000000000003,
+         "bottom": 0.673,
+         "left": 0.11800000000000001,
+         "right": 0.373
+        },
+        "found": 1.0,
+        "confidence": 0.9401709401709402
+       },
+       {
+        "box": {
+         "top": 0.297,
+         "bottom": 0.588,
+         "left": 0.661,
+         "right": 0.85
+        },
+        "found": 0.9919146445871,
+        "confidence": 0.9401709401709402
+       }
+      ],
+      "count": 2,
+      "at_least": false,
+      "presence": [
+       1.0,
+       0.9919146445871,
+       0.0005025697023038792,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0
+      ]
+     },
+     "color": {
+      "type": "choice",
+      "choice": "blue",
+      "confidence": 0.966324301346624,
+      "probabilities": {
+       "red": 0.015515589152278608,
+       "green": 0.018160109501097442,
+       "blue": 0.966324301346624
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 876,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": null,
+    "videos": [
+     {
+      "frames": [
+       "@moving_square_0.png",
+       "@moving_square_1.png",
+       "@moving_square_2.png",
+       "@moving_square_3.png",
+       "@moving_square_4.png",
+       "@moving_square_5.png",
+       "@moving_square_6.png",
+       "@moving_square_7.png"
+      ],
+      "fps": 4
+     }
+    ],
+    "questions": {
+     "direction": {
+      "type": "choice",
+      "instructions": "Which way does the green square move?",
+      "criteria": {
+       "left": "To the left",
+       "right": "To the right",
+       "still": "It does not move"
+      }
+     },
+     "color": {
+      "type": "choice",
+      "instructions": "What color is the square?",
+      "criteria": {
+       "red": null,
+       "green": null,
+       "blue": null
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "direction": {
+      "type": "choice",
+      "choice": "right",
+      "confidence": 0.9016319672731923,
+      "probabilities": {
+       "left": 0.03680428370282642,
+       "right": 0.9016319672731923,
+       "still": 0.06156374902398145
+      }
+     },
+     "color": {
+      "type": "choice",
+      "choice": "green",
+      "confidence": 0.989991465067477,
+      "probabilities": {
+       "red": 0.00406126632742191,
+       "green": 0.989991465067477,
+       "blue": 0.005947268605101017
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 133,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": null,
+    "audio": [
+     "@three_beeps.wav"
+    ],
+    "questions": {
+     "beeps": {
+      "type": "number",
+      "instructions": "How many beeps are there?",
+      "range": [
+       0,
+       10
+      ],
+      "step": 1
+     },
+     "speech": {
+      "type": "noul",
+      "instructions": "Does someone speak in the recording?"
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "beeps": {
+      "type": "number",
+      "number": 3.0,
+      "interval": [
+       3.0,
+       4.0
+      ],
+      "unit": null
+     },
+     "speech": {
+      "type": "noul",
+      "noul": 0.06640060707856593
+     }
+    },
+    "usage": {
+     "input_tokens": 113,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": null,
+    "audio": [
+     "@../../litany_against_fear_dune.wav"
+    ],
+    "questions": {
+     "beeps": {
+      "type": "number",
+      "instructions": "How many beeps are there?",
+      "range": [
+       0,
+       10
+      ],
+      "step": 1
+     },
+     "speech": {
+      "type": "noul",
+      "instructions": "Does someone speak in the recording?"
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "beeps": {
+      "type": "number",
+      "number": 0.0,
+      "interval": [
+       0.0,
+       0.0
+      ],
+      "unit": null
+     },
+     "speech": {
+      "type": "noul",
+      "noul": 0.4315551610877474
+     }
+    },
+    "usage": {
+     "input_tokens": 329,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "I was charged twice and my parcel never arrived. Please refund one charge.",
+    "images": [
+     "@shapes.png"
+    ],
+    "audio": [
+     "@three_beeps.wav"
+    ],
+    "questions": {
+     "refund": {
+      "type": "noul",
+      "instructions": "Is the customer asking for a refund?"
+     },
+     "color": {
+      "type": "choice",
+      "instructions": "What color is the square?",
+      "criteria": {
+       "red": null,
+       "green": null,
+       "blue": null
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "refund": {
+      "type": "noul",
+      "noul": 0.9481738445185104
+     },
+     "color": {
+      "type": "choice",
+      "choice": "blue",
+      "confidence": 0.9745661605042065,
+      "probabilities": {
+       "red": 0.010094549896783586,
+       "green": 0.01533928959900981,
+       "blue": 0.9745661605042065
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 430,
+     "output_tokens": 0
+    }
+   }
+  },
+  {
+   "request": {
+    "state": "I was charged twice and my parcel never arrived. Please refund one charge.",
+    "questions": {
+     "spoken": {
+      "type": "noul",
+      "instructions": {
+       "type": "input_audio",
+       "input_audio": {
+        "data": "@../../litany_against_fear_dune.wav"
+       }
+      }
+     },
+     "team": {
+      "type": "choice",
+      "instructions": "Which team should handle this?",
+      "criteria": {
+       "billing": "Charges, refunds, invoices",
+       "shipping": "Delivery and parcels",
+       "technical": "App or site faults"
+      }
+     }
+    }
+   },
+   "response": {
+    "answers": {
+     "spoken": {
+      "type": "noul",
+      "noul": 0.48352512069900655
+     },
+     "team": {
+      "type": "choice",
+      "choice": "billing",
+      "confidence": 0.548778273635835,
+      "probabilities": {
+       "billing": 0.548778273635835,
+       "shipping": 0.44398740363945327,
+       "technical": 0.007234322724711768
+      }
+     }
+    },
+    "usage": {
+     "input_tokens": 349,
+     "output_tokens": 0
+    }
+   }
+  }
+ ]
+}
