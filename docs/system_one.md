@@ -145,7 +145,19 @@ It returns `{"model", "responses": [{"answers", "usage"}, ...]}` in order. Separ
 
 ## Performance
 
-<!-- bench -->
+Measured with `python -m src.engine.openvino.d1.bench` on a 4-vCPU Xeon VM (AVX-512 VNNI, no bf16 or AMX, 16 GB): the model card's speed columns, median of warm calls, one model a process. "Decisions" counts the answers whose decision (choice, level, value, count) matches d1's own fp32 PyTorch answers on the integration requests; "max diff" is the largest probability difference to them.
+
+| Export | Disk | Peak memory | One question | 3 questions | 5K-token state | 384 px picture | Box | Boxes | 64 states in one call | Decisions | Max diff |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| d1-2B fp16 | 4.1 GB | 13.1 GB | 851 ms | 1.74 s | 61.0 s | 3.34 s | 3.71 s | 6.87 s | 1.9 / s | 19/19 | 0.0001 |
+| d1-2B int8 | 2.0 GB | 7.2 GB | 436 ms | 1.02 s | 42.3 s | 1.90 s | 2.10 s | 4.72 s | 3.4 / s | 19/19 | 0.005 |
+| d1-2B int4 | 1.4 GB | 6.0 GB | 322 ms | 0.81 s | 40.0 s | 1.73 s | 1.79 s | 4.70 s | 3.7 / s | 19/19 | 0.053 |
+| d1-Omni-2B int8 | 2.1 GB | 9.0 GB | 322 ms | 0.73 s | 43.9 s | 2.00 s | 2.30 s | 4.78 s | 3.3 / s | 27/27 | 0.028 |
+| d1-Omni-2B int4 | 1.5 GB | 7.9 GB | 384 ms | 1.07 s | 45.4 s | 1.75 s | 2.43 s | 4.92 s | 3.2 / s | 26/27 | 0.108 |
+
+- **Use int8 on CPU.** It keeps every decision, and with OpenVINO's dynamic quantization of activations (on by default for compressed weights) it runs 1.4 to 2 times as fast as fp16 at half the size. int4 is smaller and about as fast; it moved one borderline answer (a yes/no at 0.43, read 0.51) and one box edge by 0.06 on d1-Omni-2B.
+- **fp16 runs as fp32 on a CPU without bf16**, its weights expanded on first use: d1-Omni-2B fp16 peaks past the 16 GB of this machine and is not in the table (its answers match fp32 within 0.0002). Prefer fp16 on GPUs.
+- **Time grows with tokens**, about 7 ms a token here: the 5K-token state is compute-bound on 4 cores. Calls on a shared VM vary by up to 2x between runs.
 
 ## How it works
 
