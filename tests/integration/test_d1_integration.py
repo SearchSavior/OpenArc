@@ -54,6 +54,12 @@ def reference(name: str) -> dict:
     return json.loads((DATA / f"reference_answers_{name}.json").read_text())
 
 
+def near_tie(reference_answer: dict, margin: float = 0.05) -> bool:
+    """A choice whose fp32 top two options are within `margin`: one a low-bit format may flip."""
+    first, second = sorted(reference_answer["probabilities"].values(), reverse=True)[:2]
+    return first - second < margin
+
+
 def answer(pipe: D1Pipeline, request: dict) -> dict:
     return pipe.system_one([SystemOneInput.model_validate(materialize(request))])[0]["answers"]
 
@@ -83,8 +89,12 @@ def test_answers_match_d1_reference(name, fmt):
 @pytest.mark.parametrize("name", NAMES)
 def test_model_card_examples(name, fmt):
     pipe = pipeline(name, fmt)
-    a = answer(pipe, reference(name)["cases"][0]["request"])  # the model card's ticket
-    assert a["refund"]["noul"] > 0.9 and a["team"]["choice"] == "billing"
+    ticket = reference(name)["cases"][0]
+    a = answer(pipe, ticket["request"])  # the model card's ticket
+    assert a["refund"]["noul"] > 0.9
+    # d1-Omni's fp32 team is a near tie (billing 0.505, shipping 0.478) that int4 may flip
+    if not (fmt == "int4" and near_tie(ticket["response"]["answers"]["team"])):
+        assert a["team"]["choice"] == "billing"
     assert a["topics"]["choices"] == ["billing", "delivery"]
     a = answer(pipe, reference(name)["cases"][1]["request"])  # the model card's invoice
     assert (a["payee"]["text"], a["total"]["number"], a["total"]["unit"], a["due"]["date"], a["vat"]["number"]) == (
