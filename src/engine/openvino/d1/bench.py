@@ -4,7 +4,7 @@ PyTorch answers (tests/data/d1/reference_answers_*.json).
     python -m src.engine.openvino.d1.bench models/d1-2B-fp16 models/d1-2B-int8 models/d1-2B-int4 \\
         --reference tests/data/d1/reference_answers_d1-2B.json --runs 10
 
-Latency is the median of `--runs` warm calls. Agreement counts the answers whose decision (choice, choices, score
+Latency is the median of `--runs` warm calls. Peak memory is the process's: bench one model a process to read it. Agreement counts the answers whose decision (choice, choices, score
 level, read value, estimate median, box count) matches the reference, and the largest probability difference.
 """
 
@@ -14,6 +14,7 @@ import argparse
 import base64
 import io
 import json
+import resource
 import statistics
 import time
 from pathlib import Path
@@ -124,17 +125,21 @@ def agreement(pipe: D1Pipeline, reference: dict) -> dict:
     return {"decisions": f"{same}/{total}", "max_probability_diff": round(worst, 4), "max_box_edge_diff": round(edges, 4)}
 
 
-def bench(model_dir: str, device: str, runs: int, reference: str | None) -> dict:
+def bench(model_dir: str, device: str, runs: int, reference: str | None, skip: frozenset = frozenset()) -> dict:
     start = time.perf_counter()
     pipe = D1Pipeline(model_dir, device)
     load = time.perf_counter() - start
     size = sum(f.stat().st_size for f in Path(model_dir).glob("openvino_*_model.bin")) / 2**30
     out = {"model": Path(model_dir).name, "size_gb": round(size, 2), "load_s": round(load, 1)}
     for name, requests in scenarios(pipe).items():
+        if name in skip:
+            out[name] = "skipped"
+            continue
         seconds = timed(pipe, requests, runs)
         out[name] = f"{len(requests) / seconds:.1f} / s" if len(requests) > 1 else f"{seconds * 1000:.0f} ms"
     if reference:
         out.update(agreement(pipe, json.loads(Path(reference).read_text())))
+    out["peak_memory_gb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1)
     return out
 
 
@@ -152,8 +157,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--reference", default=None, help="a reference_answers_*.json to check agreement against")
     parser.add_argument("--json", type=Path, default=None, help="also write the results here")
+    parser.add_argument("--skip", action="append", default=[], help="a scenario to leave out (repeatable)")
     args = parser.parse_args(argv)
-    rows = [bench(m, args.device, args.runs, args.reference) for m in args.models]
+    rows = [bench(m, args.device, args.runs, args.reference, frozenset(args.skip)) for m in args.models]
     print(table(rows))
     if args.json:
         args.json.write_text(json.dumps(rows, indent=1))

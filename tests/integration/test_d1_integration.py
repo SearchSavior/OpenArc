@@ -6,6 +6,7 @@ one skips. The reference answers (tests/data/d1/reference_answers_*.json) are d1
 """
 
 import base64
+import gc
 import json
 import sys
 import time
@@ -37,7 +38,8 @@ def pipeline(name: str, fmt: str) -> D1Pipeline:
     if not (folder / "openvino_language_model.xml").exists():
         pytest.skip(f"no export at {folder}")
     if (name, fmt) not in _pipelines:
-        _pipelines.clear()  # one model in memory at a time
+        _pipelines.clear()  # one model in memory at a time: fp16 takes about 10 GB on a CPU without bf16
+        gc.collect()
         _pipelines[(name, fmt)] = D1Pipeline(folder)
     return _pipelines[(name, fmt)]
 
@@ -101,6 +103,7 @@ def test_server_answers_system_one_calls():
     if folder is None:
         pytest.skip("no d1-2B export")
     _pipelines.clear()
+    gc.collect()
     from fastapi.testclient import TestClient
 
     from src.server.main import app
