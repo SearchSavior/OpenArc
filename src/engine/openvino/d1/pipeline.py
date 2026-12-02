@@ -114,7 +114,6 @@ class D1Pipeline:
         self._cache_type, self._cache_block = cache.get_element_type(), [d.get_length() for d in
                                                                          list(cache.get_partial_shape())[1:]]
         self.block_size = self._cache_block[1]
-        self._caches: tuple = ()  # PagedAttention's key and value scratch, reused, grown as batches need
         self._lock = threading.Lock()
 
     @property
@@ -260,25 +259,19 @@ class D1Pipeline:
         out = self.requests[part].infer([item.inputs])
         return np.array(out[0]).reshape(-1, out[0].shape[-1])
 
-    def _cache(self, blocks: int) -> tuple:
-        """Key and value cache tensors of at least `blocks` blocks: a pass writes every block it reads, so one
-        scratch pair serves every pass and layer."""
-        import openvino as ov
-
-        if not self._caches or self._caches[0].shape[0] < blocks:
-            self._caches = ()  # free the old pair first
-            self._caches = tuple(ov.Tensor(self._cache_type, [blocks, *self._cache_block]) for _ in range(2))
-        return self._caches
-
     def _attention_inputs(self, rows: list[P.Row], width: int) -> dict:
         """The PagedAttention layouts of a batch (`paged.layouts`) as language graph inputs, with the cache."""
+        import openvino as ov
+
         layouts = paged.layouts([(len(row.ids), row.state_length, row.question_ids) for row in rows], width,
                                 self.block_size)
         inputs = {f"{kind}_{name}": value for kind, layout in layouts.items()
                   for name, value in layout.inputs(len(rows)).items()}
         del inputs["window_token_type_ids"]  # sliding layers are causal
-        key_cache, value_cache = self._cache(max(layout.blocks for layout in layouts.values()))
-        return {**inputs, "key_cache": key_cache, "value_cache": value_cache}
+        # scratch the pass writes before it reads (a few MB): every layer shares it, nothing outlives the pass
+        shape = [max(layout.blocks for layout in layouts.values()), *self._cache_block]
+        return {**inputs, "key_cache": ov.Tensor(self._cache_type, shape),
+                "value_cache": ov.Tensor(self._cache_type, shape)}
 
     def _forward(self, requests: Sequence[Prepared], batch: list[tuple[int, int]], features: dict, slots_of: dict):
         """One pass over a batch of rows: the language graph's logits at every answer slot and hidden states."""
