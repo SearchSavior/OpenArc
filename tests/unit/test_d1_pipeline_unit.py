@@ -23,7 +23,7 @@ class FakeRequest:
     def __init__(self, part: str, log: list):
         self.part, self.log = part, log
 
-    def infer(self, inputs):
+    def infer(self, inputs, share_inputs=False):
         self.log.append((self.part, inputs))
         if self.part == "text_embeddings":
             ids = inputs[0]
@@ -51,12 +51,34 @@ class FakeCompiled:
     def create_infer_request(self):
         return FakeRequest(self.part, self.log)
 
+    def release_memory(self):
+        self.log.append(("released", self.part))
+
+    def input(self, name):  # the language graph's PagedAttention cache, as the CPU plugin compiles it
+        import openvino as ov
+
+        return FakePort(ov.Type.f32, ov.PartialShape([-1, 2, 32, 16]))
+
+
+class FakePort:
+    def __init__(self, element_type, shape):
+        self.element_type, self.shape = element_type, shape
+
+    def get_element_type(self):
+        return self.element_type
+
+    def get_partial_shape(self):
+        return self.shape
+
 
 class FakeCore:
     log: list = []
 
     def compile_model(self, path, device, properties):
         return FakeCompiled(str(path).split("openvino_")[1].removesuffix("_model.xml"), FakeCore.log)
+
+    def get_property(self, device, name):
+        return "f32"
 
 
 def fake_export(name: str, tmp_path) -> str:
@@ -77,6 +99,7 @@ def pipeline(monkeypatch, tmp_path):
     import openvino
 
     monkeypatch.setattr(openvino, "Core", FakeCore)
+    monkeypatch.setattr(pipeline_module.paged, "read_model", lambda core, path, kv_heads, head_dim: path)
     FakeCore.log = []
 
     def make(name: str = "d1-2B", **kwargs):
@@ -130,8 +153,11 @@ def test_slot_index_points_at_each_rows_answer_slots(pipeline):
     width = lang["inputs_embeds"].shape[1]
     want = [end for row in req.rows for ends in row.ends for end in ends]
     assert list(lang["slot_index"]) == want and all(s < width for s in want)
-    assert lang["state_length"].tolist() == [req.rows[0].state_length]
-    assert lang["question_ids"][0, :req.rows[0].state_length].tolist() == [-1] * req.rows[0].state_length
+    row = req.rows[0]
+    assert lang["set_subsequence_begins"][1] == len(row.ids)  # the state view: the whole row, read both ways
+    assert lang["set_token_type_ids"][:len(row.ids)].tolist() == [1] * len(row.ids)
+    assert lang["window_gather"].tolist() == list(range(len(row.ids)))  # sliding layers: the row, causal
+    assert lang["key_cache"].shape[1:] == [2, 32, 16]
 
 
 def test_answers_do_not_depend_on_batching(pipeline):
@@ -144,6 +170,10 @@ def test_answers_do_not_depend_on_batching(pipeline):
     many_passes = run(pipe, *reqs)
     assert sum(p == "language" for p, _ in FakeCore.log) > passes == 1
     assert json.dumps(one_pass) == json.dumps(many_passes)
+    # each call hands back its buffers once, after its last pass
+    assert [entry for entry in FakeCore.log if entry[0] == "released"] == [
+        ("released", part) for part in ("text_embeddings", "language", "vision_embeddings")]
+    assert FakeCore.log[-1][0] == "released"
 
 
 def test_questions_pack_set_size_to_a_row(pipeline):

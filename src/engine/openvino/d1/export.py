@@ -9,14 +9,16 @@ The export loads the checkpoint with its own remote code, so it runs in an envir
 The output folder holds one IR per part and the checkpoint files the engine reads:
 
 - openvino_text_embeddings_model.xml   input_ids [B, T] -> inputs_embeds [B, T, D]
-- openvino_language_model.xml          one stateless pass under d1's "set" attention (`language_forward`)
+- openvino_language_model.xml          one stateless pass under d1's "set" attention, on PagedAttention (`LanguageModel`)
 - openvino_vision_embeddings_model.xml pixel_values [N, H, W, P] (raster patches) -> [N, H*W/4, D]
 - openvino_audio_encoder_model.xml     input_features [1, 128, F] -> [1, ceil(F/8), D] (d1-Omni only)
 - config.json, tokenizer.json, tokenizer_config.json, processor_config.json, calibration.json, LICENSE,
   openarc_d1.json (what was exported, and how)
 
-The traced forwards are written for export: every mask, position and RoPE table is built in the graph, and no
-branch depends on a cache. The vision and audio forwards follow the LFM3 patchers of optimum-intel (Apache 2.0).
+The traced forwards are written for export: positions and RoPE tables are built in the graph and no branch depends
+on a cache. The language model's attention layers are OpenVINO's PagedAttentionExtension, the op OpenVINO GenAI serves
+LLMs with, under layouts the engine builds (`paged.py`): no dense mask, and attention memory linear in the tokens. The
+vision and audio forwards follow the LFM3 patchers of optimum-intel (Apache 2.0).
 """
 
 from __future__ import annotations
@@ -33,12 +35,16 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from src.engine.openvino.d1 import paged
+
 logger = logging.getLogger(__name__)
 
 # the checkpoint files the engine reads besides the IRs
 CHECKPOINT_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "processor_config.json",
                     "calibration.json", "chat_template.jinja", "LICENSE")
 WEIGHT_FORMATS = ("fp16", "int8", "int4")
+# PagedAttention's cache block, for the example inputs only: the plugin sets the compiled cache's own
+BLOCK_SIZE = 32
 # fp16 masks: a large negative that stays finite in f16, so a row with every key masked gives no NaN
 MASKED = torch.finfo(torch.float16).min
 
@@ -86,34 +92,77 @@ def short_conv(conv_module: nn.Module, hidden: torch.Tensor, attention_mask: tor
     return conv_module.out_proj((c_gate * out).transpose(-1, -2).contiguous())
 
 
-def attention(attn: nn.Module, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, mask: torch.Tensor,
-              heads: int, kv_heads: int, head_dim: int) -> torch.Tensor:
-    """LFM3 attention: q/k norms, RoPE in f32, a per-head sigmoid gate on the output."""
+class PagedAttention(nn.Module):
+    """Where the converter puts OpenVINO's PagedAttentionExtension (`paged.paged_attention`): query, key, value
+    [N, heads * head_dim] packed in a layout's token order, the shared cache, then the layout's `paged.CONTROL` inputs
+    (and, for set attention, its token types). Tracing only needs its output's shape."""
+
+    op = ""  # the custom op the converter maps
+
+    def forward(self, query, key, value, key_cache, value_cache, *layout):
+        return torch.zeros_like(query)
+
+
+class SetAttention(PagedAttention):
+    op = "D1SetAttention"
+
+
+class WindowAttention(PagedAttention):
+    op = "D1WindowAttention"
+
+
+def paged_extensions(text_config) -> list:
+    """The conversion of `SetAttention` and `WindowAttention` to PagedAttention stand-ins (`paged.D1PagedAttention`)."""
+    from openvino.frontend.pytorch import ConversionExtension, ModuleExtension
+
+    def converter(sliding_window: int):
+        def convert(context):
+            q, k, v, key_cache, value_cache, *rest = [context.get_input(i) for i in range(context.get_input_size())]
+            controls = dict(zip(paged.CONTROL, rest))
+            token_types = rest[len(paged.CONTROL)] if len(rest) > len(paged.CONTROL) else None
+            return [paged.paged_attention(q, k, v, key_cache, value_cache, controls, token_types,
+                                          head_dim=text_config.head_dim, sliding_window=sliding_window)]
+        return convert
+
+    return [ModuleExtension(SetAttention, SetAttention.op), ModuleExtension(WindowAttention, WindowAttention.op),
+            ConversionExtension(SetAttention.op, converter(0)),
+            ConversionExtension(WindowAttention.op, converter(text_config.sliding_window))]
+
+
+def attention(attn: nn.Module, op: PagedAttention, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+              cache: tuple, layout: dict, heads: int, head_dim: int) -> torch.Tensor:
+    """LFM3 attention on PagedAttention: q/k norms, RoPE in f32 at each token's place in its row, the packed tokens
+    gathered into the layout's order and the outputs scattered back, a per-head sigmoid gate on the output."""
     b, t, _ = hidden.shape
-    query = attn.q_norm(attn.q_proj(hidden).view(b, t, -1, head_dim)).transpose(1, 2)
-    key = attn.k_norm(attn.k_proj(hidden).view(b, t, -1, head_dim)).transpose(1, 2)
-    value = attn.v_proj(hidden).view(b, t, -1, head_dim).transpose(1, 2)
+    query = attn.q_norm(attn.q_proj(hidden).view(b, t, -1, head_dim))
+    key = attn.k_norm(attn.k_proj(hidden).view(b, t, -1, head_dim))
+    value = attn.v_proj(hidden)
     dtype = query.dtype
     query = (query.float() * cos + rotate_half(query.float()) * sin).to(dtype)
     key = (key.float() * cos + rotate_half(key.float()) * sin).to(dtype)
-    out = F.scaled_dot_product_attention(query, repeat_kv(key, heads // kv_heads), repeat_kv(value, heads // kv_heads),
-                                         attn_mask=mask, scale=head_dim**-0.5)
+
+    def packed(x):
+        return x.reshape(b * t, -1).index_select(0, layout["gather"])
+
+    out = op(packed(query), packed(key), packed(value), *cache, *layout["controls"])
+    out = out.index_select(0, layout["scatter"]).view(b, t, heads, head_dim)
     gate = torch.sigmoid(attn.gate_proj(hidden)).view(b, t, heads, 1)
-    return attn.o_proj((out.transpose(1, 2) * gate).reshape(b, t, heads * head_dim))
+    return attn.o_proj((out * gate).reshape(b, t, heads * head_dim))
 
 
 class LanguageModel(nn.Module):
     """d1's language model over a right-padded batch of packed rows, `[state][q1]..[qN]`, in one pass.
 
-    - full-attention layers: d1's "set" attention. A state token sees the state and every question, a question token
-      the state and its own question, both ways: `(q < state) | (k < state) | (question[q] == question[k])`, over real
-      keys. A lone question is `state_length` = its row's length (read whole, both ways).
-    - sliding-attention layers: causal within the window; conv layers: causal, padded positions zeroed.
+    - full-attention layers: d1's "set" attention on PagedAttention under the `set` layout (`paged.layouts`): a state
+      token sees the state and every question, a question token the state and its own question, both ways.
+    - sliding-attention layers: causal within the window, on PagedAttention under the `window` layout.
+    - conv layers: causal, padded positions zeroed.
 
-    Inputs: inputs_embeds [B, T, D] (media features merged in), attention_mask [B, T], state_length [B],
-    question_ids [B, T] (each token's question 1..N, -1 on the state), slot_index [S] (`row * T + position`).
-    Outputs: logits [S, V], the LM head at the answer slots only; last_hidden_state [B, T, D], the final hidden
-    states the pointer reads of text, number and date answers score."""
+    Inputs: inputs_embeds [B, T, D] (media features merged in), attention_mask [B, T], slot_index [S]
+    (`row * T + position`), key_cache and value_cache (PagedAttention's, scratch every layer writes and reads within
+    the pass), and each layout's inputs (`paged.Layout.inputs`), `set_*` and `window_*`, the window layout without
+    token types. Outputs: logits [S, V], the LM head at the answer slots only; last_hidden_state [B, T, D], the
+    final hidden states the pointer reads of text, number and date answers score."""
 
     def __init__(self, language_model: nn.Module, lm_head: nn.Module, text_config):
         super().__init__()
@@ -121,27 +170,29 @@ class LanguageModel(nn.Module):
         self.final_norm = language_model.embedding_norm
         self.lm_head = lm_head
         self.layer_types = list(text_config.layer_types)
-        self.heads, self.kv_heads = text_config.num_attention_heads, text_config.num_key_value_heads
-        self.head_dim, self.window = text_config.head_dim, text_config.sliding_window
+        self.heads, self.head_dim = text_config.num_attention_heads, text_config.head_dim
         self.inv_freq = rope_frequencies(text_config)
+        self.paged = nn.ModuleDict({"full_attention": SetAttention(), "sliding_attention": WindowAttention()})
 
-    def forward(self, inputs_embeds, attention_mask, state_length, question_ids, slot_index):
+    def forward(self, inputs_embeds, attention_mask, slot_index, key_cache, value_cache,
+                set_gather, set_scatter, set_past_lens, set_subsequence_begins, set_block_indices,
+                set_block_indices_begins, set_max_context_len, set_token_type_ids,
+                window_gather, window_scatter, window_past_lens, window_subsequence_begins, window_block_indices,
+                window_block_indices_begins, window_max_context_len):
         b, t, hidden_size = inputs_embeds.shape
+        layouts = {
+            "full_attention": {"gather": set_gather, "scatter": set_scatter,
+                               "controls": (set_past_lens, set_subsequence_begins, set_block_indices,
+                                            set_block_indices_begins, set_max_context_len, set_token_type_ids)},
+            "sliding_attention": {"gather": window_gather, "scatter": window_scatter,
+                                  "controls": (window_past_lens, window_subsequence_begins, window_block_indices,
+                                               window_block_indices_begins, window_max_context_len)}}
         positions = torch.arange(t)
-        queries, keys = positions[None, :, None], positions[None, None, :]
-        state = state_length[:, None, None]
-        set_allowed = ((queries < state) | (keys < state) | (question_ids[:, :, None] == question_ids[:, None, :]))
-        set_allowed = set_allowed & attention_mask[:, None, :].bool()
-        distance = positions[:, None] - positions[None, :]
-        window_allowed = (distance >= 0) & (distance < torch.tensor(self.window, dtype=distance.dtype))
-        zero = torch.zeros((), dtype=inputs_embeds.dtype)
-        masks = {"full_attention": torch.where(set_allowed[:, None], zero, MASKED),
-                 "sliding_attention": torch.where(window_allowed[None, None], zero, MASKED)}
         rope = {}
         for layer_type, inv_freq in self.inv_freq.items():
             freqs = (inv_freq[None, :, None] @ positions[None, None, :].float()).transpose(1, 2)
             emb = torch.cat((freqs, freqs), dim=-1)
-            rope[layer_type] = (emb.cos().unsqueeze(1), emb.sin().unsqueeze(1))
+            rope[layer_type] = (emb.cos()[:, :, None], emb.sin()[:, :, None])  # [1, T, 1, head_dim]
 
         hidden = inputs_embeds
         for layer, layer_type in zip(self.layers, self.layer_types):
@@ -150,8 +201,8 @@ class LanguageModel(nn.Module):
                 out = short_conv(layer.conv, operator_input, attention_mask)
             else:
                 cos, sin = rope[layer_type]
-                out = attention(layer.self_attn, operator_input, cos, sin, masks[layer_type], self.heads,
-                                self.kv_heads, self.head_dim)
+                out = attention(layer.self_attn, self.paged[layer_type], operator_input, cos, sin,
+                                (key_cache, value_cache), layouts[layer_type], self.heads, self.head_dim)
             if hasattr(layer, "post_operator_norm"):
                 out = layer.post_operator_norm(out)
             hidden = hidden + out
@@ -284,6 +335,7 @@ class Part:
     inputs: dict[str, tuple[torch.Tensor, tuple[int, ...]]]  # name -> (example, dynamic dims as -1)
     outputs: tuple[str, ...]
     int4: bool = False  # the part int4 applies to; every other part is int8 under int4
+    extensions: tuple = ()  # conversion extensions: the language model's PagedAttention
 
 
 def parts(model, config) -> list[Part]:
@@ -291,21 +343,25 @@ def parts(model, config) -> list[Part]:
     text = config.text_config
     body = model.model
     hidden = text.hidden_size
-    # two right-padded rows, one state and two questions each, so every mask branch is traced
-    question_ids = torch.full((2, 16), -1, dtype=torch.int64)
-    question_ids[0, 6:10], question_ids[0, 10:14], question_ids[1, 8:12], question_ids[1, 12:16] = 1, 2, 1, 2
+    # two right-padded rows, one state and two questions each
+    rows = [(14, 6, [-1] * 6 + [1] * 4 + [2] * 4), (16, 8, [-1] * 8 + [1] * 4 + [2] * 4)]
     attention_mask = torch.ones(2, 16, dtype=torch.int64)
     attention_mask[0, 14:] = 0
+    cache = torch.zeros(4, text.num_key_value_heads, BLOCK_SIZE, text.head_dim)
+    language_inputs = {"inputs_embeds": (torch.randn(2, 16, hidden), (-1, -1, hidden)),
+                       "attention_mask": (attention_mask, (-1, -1)),
+                       "slot_index": (torch.tensor([9, 13, 27, 31]), (-1,)),
+                       "key_cache": (cache, (-1, -1, -1, -1)), "value_cache": (cache, (-1, -1, -1, -1))}
+    for kind, layout in paged.layouts(rows, 16, BLOCK_SIZE).items():
+        for name, value in layout.inputs(len(rows)).items():
+            if kind == "window" and name == "token_type_ids":
+                continue
+            language_inputs[f"{kind}_{name}"] = (torch.from_numpy(value), (-1,) * value.ndim)
     out = [
         Part("text_embeddings", TextEmbeddings(model.get_input_embeddings()),
              {"input_ids": (torch.randint(0, 1000, (2, 16)), (-1, -1))}, ("inputs_embeds",)),
-        Part("language", LanguageModel(body.language_model, model.lm_head, text),
-             {"inputs_embeds": (torch.randn(2, 16, hidden), (-1, -1, hidden)),
-              "attention_mask": (attention_mask, (-1, -1)),
-              "state_length": (torch.tensor([6, 8]), (-1,)),
-              "question_ids": (question_ids, (-1, -1)),
-              "slot_index": (torch.tensor([9, 13, 27, 31]), (-1,))},
-             ("logits", "last_hidden_state"), int4=True),
+        Part("language", LanguageModel(body.language_model, model.lm_head, text), language_inputs,
+             ("logits", "last_hidden_state"), int4=True, extensions=tuple(paged_extensions(text))),
     ]
     vision = config.vision_config
     patch_dim = 3 * vision.temporal_patch_size * vision.patch_size**2
@@ -324,8 +380,8 @@ def convert(part: Part, sixteen_bit: bool):
     import openvino as ov
 
     example = {name: value for name, (value, _) in part.inputs.items()}
-    shapes = [(name, ov.PartialShape(list(dims)), ov.Type.i64 if value.dtype == torch.int64 else ov.Type.f32)
-              for name, (value, dims) in part.inputs.items()]
+    types = {torch.int64: ov.Type.i64, torch.int32: ov.Type.i32, torch.float32: ov.Type.f32}
+    shapes = [(name, ov.PartialShape(list(dims)), types[value.dtype]) for name, (value, dims) in part.inputs.items()]
     module = part.module.eval()
     if sixteen_bit:
         from openvino.frontend.pytorch import patch_model
@@ -333,7 +389,8 @@ def convert(part: Part, sixteen_bit: bool):
         getattr(patch_model, "__make_16bit_traceable")(module)
     try:
         with torch.no_grad():
-            ov_model = ov.convert_model(module, example_input=example, input=shapes)
+            ov_model = ov.convert_model(module, example_input=example, input=shapes,
+                                        extension=list(part.extensions) or None)
     finally:
         if sixteen_bit:
             patch_model.unpatch_model(module, "_openvino_module_extension_patch_orig_forward")

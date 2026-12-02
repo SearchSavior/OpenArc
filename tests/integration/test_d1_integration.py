@@ -33,6 +33,12 @@ TOLERANCE = {
 }
 # fp16 weights run as fp32 on a CPU without bf16: d1-Omni-2B then peaks past 14 GB
 FP16_MEMORY_GB = 20
+
+
+def runs_bf16() -> bool:
+    import openvino as ov
+
+    return "BF16" in ov.Core().get_property("CPU", "OPTIMIZATION_CAPABILITIES")
 _pipelines: dict = {}
 
 
@@ -41,8 +47,9 @@ def pipeline(name: str, fmt: str) -> D1Pipeline:
     if not (folder / "openvino_language_model.xml").exists():
         pytest.skip(f"no export at {folder}")
     memory_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
-    if fmt == "fp16" and memory_gb < FP16_MEMORY_GB:
-        pytest.skip(f"fp16 on CPU needs about {FP16_MEMORY_GB} GB of memory, this machine has {memory_gb:.0f}")
+    if fmt == "fp16" and memory_gb < FP16_MEMORY_GB and not runs_bf16():
+        pytest.skip(f"fp16 on a CPU without bf16 needs about {FP16_MEMORY_GB} GB of memory, this machine has "
+                    f"{memory_gb:.0f}")
     if (name, fmt) not in _pipelines:
         _pipelines.clear()  # one model in memory at a time: fp16 takes about 10 GB on a CPU without bf16
         gc.collect()

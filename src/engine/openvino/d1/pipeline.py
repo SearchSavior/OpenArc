@@ -10,6 +10,7 @@ budget, each batch is one pass of the language graph, and every answer is read o
 
 from __future__ import annotations
 
+import ctypes
 import json
 import threading
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ import numpy as np
 
 from src.engine.openvino.d1 import answers as A
 from src.engine.openvino.d1 import media as M
+from src.engine.openvino.d1 import paged
 from src.engine.openvino.d1 import prompt as P
 from src.engine.openvino.d1.tokenizer import D1Tokenizer
 from src.server.schemas.modeling.contract_d1 import (
@@ -36,6 +38,17 @@ from src.server.schemas.modeling.contract_d1 import (
 )
 
 PARTS = ("text_embeddings", "language", "vision_embeddings", "audio_encoder")
+
+
+def _glibc():
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        return libc if hasattr(libc, "malloc_trim") else None
+    except OSError:  # not glibc: nothing to trim
+        return None
+
+
+_LIBC = _glibc()
 
 
 @dataclass
@@ -75,11 +88,21 @@ class D1Pipeline:
         self.media_ids = {kind: self.tok.token_id(self.media_settings.tokens[kind]) for kind in M.KINDS}
 
         core = ov.Core()
+        properties = properties or {}
         self.compiled = {}
         for part in PARTS:
             path = self.dir / f"openvino_{part}_model.xml"
-            if path.exists():
-                self.compiled[part] = core.compile_model(str(path), device, properties or {})
+            if not path.exists():
+                continue
+            if part == "language":  # its attention on PagedAttention, the cache at the inference precision
+                text = self.config["text_config"]
+                model = paged.read_model(core, path, text["num_key_value_heads"], text["head_dim"])
+                precision = properties.get("INFERENCE_PRECISION_HINT") or core.get_property(
+                    device, "INFERENCE_PRECISION_HINT")
+                self.compiled[part] = core.compile_model(model, device, {"KV_CACHE_PRECISION": precision,
+                                                                         **properties})
+            else:
+                self.compiled[part] = core.compile_model(str(path), device, properties)
         for required in ("text_embeddings", "language", "vision_embeddings"):
             if required not in self.compiled:
                 raise FileNotFoundError(f"{self.dir} has no openvino_{required}_model.xml: export it with "
@@ -87,6 +110,11 @@ class D1Pipeline:
         if self.logmel is not None and "audio_encoder" not in self.compiled:
             raise FileNotFoundError(f"{self.dir} has no openvino_audio_encoder_model.xml")
         self.requests = {part: model.create_infer_request() for part, model in self.compiled.items()}
+        cache = self.compiled["language"].input("value_cache")  # [blocks, kv heads, block size, head dim]
+        self._cache_type, self._cache_block = cache.get_element_type(), [d.get_length() for d in
+                                                                         list(cache.get_partial_shape())[1:]]
+        self.block_size = self._cache_block[1]
+        self._caches: tuple = ()  # PagedAttention's key and value scratch, reused, grown as batches need
         self._lock = threading.Lock()
 
     @property
@@ -188,14 +216,26 @@ class D1Pipeline:
         slots_of = {}  # (request, question) -> each slot's readout result, in order
         with self._lock:
             features: dict[int, np.ndarray] = {}
-            for batch in self._batches(requests, rows):
-                self._forward(requests, batch, features, slots_of)
+            try:
+                for batch in self._batches(requests, rows):
+                    self._forward(requests, batch, features, slots_of)
+            finally:
+                self._release_memory()
         out = []
         for i, req in enumerate(requests):
             answers = {name: self._answer(req, k, slots_of[(i, k)]) for k, name in enumerate(req.names)}
             out.append({"answers": answers,
                         "usage": {"input_tokens": sum(len(row.ids) for row in req.rows), "output_tokens": 0}})
         return out
+
+    def _release_memory(self) -> None:
+        """Hand back what a call's passes held: the plugin keeps intermediate buffers sized for the largest pass it
+        ran (about 1 GB after a 5K-token state), and glibc keeps freed memory in its arenas. Reallocating them each
+        call costs nothing measurable."""
+        for compiled in self.compiled.values():
+            compiled.release_memory()
+        if _LIBC is not None:
+            _LIBC.malloc_trim(0)
 
     def _batches(self, requests: Sequence[Prepared], rows: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
         """Rows right-padded into batches of at most `token_budget` padded tokens: a request's rows together unless
@@ -220,16 +260,34 @@ class D1Pipeline:
         out = self.requests[part].infer([item.inputs])
         return np.array(out[0]).reshape(-1, out[0].shape[-1])
 
+    def _cache(self, blocks: int) -> tuple:
+        """Key and value cache tensors of at least `blocks` blocks: a pass writes every block it reads, so one
+        scratch pair serves every pass and layer."""
+        import openvino as ov
+
+        if not self._caches or self._caches[0].shape[0] < blocks:
+            self._caches = ()  # free the old pair first
+            self._caches = tuple(ov.Tensor(self._cache_type, [blocks, *self._cache_block]) for _ in range(2))
+        return self._caches
+
+    def _attention_inputs(self, rows: list[P.Row], width: int) -> dict:
+        """The PagedAttention layouts of a batch (`paged.layouts`) as language graph inputs, with the cache."""
+        layouts = paged.layouts([(len(row.ids), row.state_length, row.question_ids) for row in rows], width,
+                                self.block_size)
+        inputs = {f"{kind}_{name}": value for kind, layout in layouts.items()
+                  for name, value in layout.inputs(len(rows)).items()}
+        del inputs["window_token_type_ids"]  # sliding layers are causal
+        key_cache, value_cache = self._cache(max(layout.blocks for layout in layouts.values()))
+        return {**inputs, "key_cache": key_cache, "value_cache": value_cache}
+
     def _forward(self, requests: Sequence[Prepared], batch: list[tuple[int, int]], features: dict, slots_of: dict):
         """One pass over a batch of rows: the language graph's logits at every answer slot and hidden states."""
         rows = [requests[i].rows[r] for i, r in batch]
         width = max(len(row.ids) for row in rows)
         ids = np.full((len(rows), width), self.pad_id, dtype=np.int64)
         mask = np.zeros_like(ids)
-        question = np.full_like(ids, -1)
         for b, row in enumerate(rows):
             ids[b, :len(row.ids)], mask[b, :len(row.ids)] = row.ids, 1
-            question[b, :len(row.question_ids)] = row.question_ids
         embeds = np.array(self.requests["text_embeddings"].infer([ids])[0], dtype=np.float32)
         for b, row in enumerate(rows):
             for kind in M.KINDS:
@@ -248,9 +306,8 @@ class D1Pipeline:
                  for k, ends in enumerate(row.ends) for end in ends]
         out = self.requests["language"].infer({
             "inputs_embeds": embeds, "attention_mask": mask,
-            "state_length": np.array([row.state_length for row in rows], dtype=np.int64),
-            "question_ids": question,
-            "slot_index": np.array([b * width + end for b, _, _, end in slots], dtype=np.int64)})
+            "slot_index": np.array([b * width + end for b, _, _, end in slots], dtype=np.int64),
+            **self._attention_inputs(rows, width)}, share_inputs=True)
         logits, hidden = out["logits"], out["last_hidden_state"]
         for j, (b, (i, r), k, end) in enumerate(slots):
             q_index = rows[b].first + k

@@ -12,6 +12,8 @@ from tokenizers import Tokenizer
 # A zero-width space after the first character of a special token's string in the caller's text: it reads the same
 # and is no longer the token, so a state holding `<|im_end|>` cannot close its turn.
 BREAK = "​"
+# texts up to this long are memoised: question suffixes, headers and option codes repeat, states and prompts rarely
+CACHED_CHARS = 512
 
 
 class D1Tokenizer:
@@ -23,7 +25,7 @@ class D1Tokenizer:
         specials = sorted((t.content for t in tokenizer.get_added_tokens_decoder().values()
                            if t.special and len(t.content) > 1 and BREAK not in t.content), key=len, reverse=True)
         self._specials = re.compile("|".join(map(re.escape, specials))) if specials else None
-        self.encode = lru_cache(maxsize=8192)(self._encode)  # question suffixes and option codes repeat
+        self._cached = lru_cache(maxsize=8192)(self._encode)
 
     @classmethod
     def from_dir(cls, path: str | Path) -> "D1Tokenizer":
@@ -32,6 +34,10 @@ class D1Tokenizer:
         bos = config.get("bos_token")
         bos = bos.get("content") if isinstance(bos, dict) else bos
         return cls(Tokenizer.from_file(str(path / "tokenizer.json")), bos if isinstance(bos, str) else "")
+
+    def encode(self, text: str) -> tuple[int, ...]:
+        """`text`'s ids, without special tokens added."""
+        return self._cached(text) if len(text) <= CACHED_CHARS else self._encode(text)
 
     def _encode(self, text: str) -> tuple[int, ...]:
         return tuple(self._tok.encode(text, add_special_tokens=False).ids)
