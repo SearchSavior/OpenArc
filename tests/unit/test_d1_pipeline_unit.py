@@ -175,15 +175,10 @@ def test_rows_are_packed_side_by_side_without_padding(pipeline):
     assert lang["slot_index"].tolist() == want
 
 
-def test_pictures_of_one_size_are_encoded_together(pipeline, monkeypatch):
+def test_each_media_item_is_encoded_once(pipeline):
     pipe = pipeline()
-    other = {**PICTURE, "images": ["@moving_square_0.png"], "questions": {"n": {"type": "noul", "instructions": "x"}}}
-    run(pipe, PICTURE, PICTURE, other)
-    calls = [i[0].shape for p, i in FakeCore.log if p == "vision_embeddings"]
-    assert sorted(c[0] for c in calls) == [1, 2]  # the two shapes pictures together, the other picture alone
-    FakeCore.log.clear()
-    monkeypatch.setattr(pipeline_module, "VISION_PATCHES", calls[0][1] * calls[0][2])  # one picture a call
-    run(pipe, PICTURE, PICTURE)
+    many = {**PICTURE, "questions": {f"q{i}": {"type": "noul", "instructions": f"q{i}?"} for i in range(20)}}
+    run(pipe, many, PICTURE)  # two rows share the first request's picture
     assert [i[0].shape[0] for p, i in FakeCore.log if p == "vision_embeddings"] == [1, 1]
 
 

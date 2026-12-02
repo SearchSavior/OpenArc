@@ -147,18 +147,19 @@ It returns `{"model", "responses": [{"answers", "usage"}, ...]}` in order. Separ
 
 Measured with `python -m src.engine.openvino.d1.bench` on a 4-vCPU Xeon VM (AMX and AVX-512 bf16, 16 GB): the model card's speed columns, median of warm calls, one model a process. "Decisions" counts the answers whose decision (choice, level, value, count) matches d1's own fp32 PyTorch answers on the integration requests; "max diff" is the largest probability difference to them.
 
-| Export | Disk | Peak memory | One question | 3 questions | 5K-token state | 384 px picture | Box | Boxes | 64 states in one call | Decisions | Max diff |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| d1-2B fp16 | 4.1 GB | 9.7 GB | 205 ms | 355 ms | 11.5 s | 602 ms | 630 ms | 1.55 s | 11.2 / s | 19/19 | 0.004 |
-| d1-2B int8 | 2.0 GB | 5.8 GB | 189 ms | 343 ms | 10.8 s | 623 ms | 727 ms | 1.41 s | 12.4 / s | 19/19 | 0.010 |
-| d1-2B int4 | 1.4 GB | 4.8 GB | 156 ms | 298 ms | 10.6 s | 520 ms | 587 ms | 1.42 s | 11.7 / s | 19/19 | 0.063 |
-| d1-Omni-2B fp16 | 4.3 GB | 9.6 GB | 153 ms | 337 ms | 13.2 s | 632 ms | 789 ms | 1.75 s | 10.1 / s | 27/27 | 0.006 |
-| d1-Omni-2B int8 | 2.1 GB | 6.9 GB | 170 ms | 383 ms | 11.3 s | 623 ms | 693 ms | 1.48 s | 11.8 / s | 27/27 | 0.014 |
-| d1-Omni-2B int4 | 1.5 GB | 5.8 GB | 122 ms | 307 ms | 11.3 s | 677 ms | 747 ms | 1.48 s | 11.3 / s | 25/27 | 0.175 |
+| Export | Disk | Peak memory | One question | 3 questions | 5K-token state | 384 px picture | Box | Boxes | 64 states in one call | 64 mixed-length states | Decisions | Max diff |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| d1-2B fp16 | 4.1 GB | 8.0 GB | 235 ms | 449 ms | 13.3 s | 681 ms | 1.00 s | 1.68 s | 8.6 / s | 2.6 / s | 19/19 | 0.006 |
+| d1-2B int8 | 2.0 GB | 5.5 GB | 208 ms | 468 ms | 14.6 s | 863 ms | 950 ms | 1.94 s | 8.2 / s | 2.5 / s | 19/19 | 0.007 |
+| d1-2B int4 | 1.4 GB | 4.4 GB | 182 ms | 391 ms | 14.4 s | 820 ms | 961 ms | 2.26 s | 7.2 / s | 2.3 / s | 19/19 | 0.063 |
+| d1-Omni-2B fp16 | 4.3 GB | 8.8 GB | 213 ms | 357 ms | 13.2 s | 745 ms | 833 ms | 1.69 s | 8.8 / s | 2.8 / s | 27/27 | 0.003 |
+| d1-Omni-2B int8 | 2.1 GB | 6.1 GB | 215 ms | 477 ms | 13.9 s | 767 ms | 842 ms | 1.79 s | 8.1 / s | 2.4 / s | 27/27 | 0.020 |
+| d1-Omni-2B int4 | 1.5 GB | 5.0 GB | 209 ms | 409 ms | 13.6 s | 761 ms | 914 ms | 1.82 s | 7.9 / s | 2.2 / s | 25/27 | 0.175 |
 
 - **Use int8 or int4 on CPU.** Both keep d1-2B's decisions at half or a third of fp16's size and memory, and run as fast. On d1-Omni-2B, int4 flipped two near ties of fp32 (the model card ticket's team, billing 0.505 against shipping 0.478; a yes/no at 0.43, read 0.52) and moved one box edge by 0.07; int8 keeps every decision.
 - **fp16 needs bf16 hardware on CPU.** With AMX or AVX-512 bf16 (as here) OpenVINO computes in bf16; without, fp16 weights expand to fp32 on first use and d1-Omni-2B peaks past 16 GB. Prefer fp16 on GPUs.
-- **Time grows with tokens**, about 2 ms a token here: the 5K-token state is compute-bound on 4 cores. Calls on a shared VM vary by up to 2x between runs.
+- **Packed passes**: on 64 states of 1 to 16 times a ticket's length, packing the rows instead of padding them to the longest runs 1.5 times as fast (int8: 1.7 to 2.5 states a second on d1-2B, 1.6 to 2.4 on d1-Omni-2B) and peaks 1.9 to 2.3 GB lower.
+- **Time grows with tokens**, about 2 to 3 ms a token here: the 5K-token state is compute-bound on 4 cores. Calls on a shared VM vary by up to 2x between runs.
 
 ### Memory
 
@@ -174,7 +175,7 @@ Each request is rendered as d1 renders it: the media's placeholder tokens, the s
 
 - **Calls.** Each model has one worker. It takes a call and every call already waiting (up to 64), checks each on its own (a bad call fails alone) and answers the others together. Calls that arrive during a run wait for the next.
 - **Rows.** A request becomes one row per `set_size` questions, each holding the media, the state and its questions. A request with more questions than `set_size` reads its state once per row: d1's state reads its row's questions from the third layer on, so rows cannot share it without changing the answers.
-- **Media.** A run encodes its media first: pictures and videos of one patch grid go through the vision encoder together, up to 32768 patches a call; clips go one at a time.
+- **Media.** A run encodes each picture, video and clip once, one at a time: batching pictures of one size through the vision encoder measured no faster on CPU.
 - **Passes.** Rows are packed side by side into one sequence, with no padding, up to 4096 tokens a pass (past a few thousand, a larger pass only takes more memory); a request's rows share a pass unless they alone pass it, and a longer row runs alone. Each token carries its row and its place in it: the convolution layers stop at a row's start, the attention layouts below never cross rows, and positions restart at every row.
 
 ### Attention

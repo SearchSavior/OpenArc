@@ -62,9 +62,6 @@ def scenarios(pipe: D1Pipeline) -> dict[str, list[dict]]:
         "64 states in one call": [{"state": f"Ticket {i}: {TICKET}", "questions": {"refund": REFUND}} for i in range(64)],
         "64 mixed-length states": [{"state": f"Ticket {i}: " + TICKET * (1 + i % 16), "questions": {"refund": REFUND}}
                                    for i in range(64)],
-        "8 pictures in one call": [{"state": None, "images": [picture],
-                                    "questions": {"square": {"type": "noul", "instructions": "Is there a blue square?"}}}
-                                   for _ in range(8)],
     }
 
 

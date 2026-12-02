@@ -4,9 +4,9 @@
     pipeline.system_one([SystemOneInput(state="...", questions={...})])
 
 A request is prepared on its own (`prepare`: its questions checked against the checkpoint, its media decoded), so a
-bad one fails alone; prepared requests then run together (`run`): their media are encoded, pictures of one size
-together, and their rows are packed side by side, with no padding, into passes of the language graph under a token
-budget; every answer is read off its slots.
+bad one fails alone; prepared requests then run together (`run`): their media are encoded, and their rows are
+packed side by side, with no padding, into passes of the language graph under a token budget; every answer is read off
+its slots.
 """
 
 from __future__ import annotations
@@ -43,10 +43,8 @@ PARTS = ("text_embeddings", "language", "vision_embeddings", "audio_encoder")
 # buffers are released (`D1Pipeline._release_memory`); smaller calls skip them: they would cost 10 to 30 ms
 TRIM_TOKENS, RELEASE_TOKENS = 512, 2048
 # the most tokens a pass packs: activations grow with it, throughput does not past a few thousand (d1-2B int8 on 4
-# cores: 256 states at 2.0 a second with 4096 or 16384, peaks of 5.3 and 8.3 GB); a longer row runs alone
+# cores: 256 states at 2.4 a second with 4096, 8192 or 16384, peaks of 5.3, 6.3 and 8.3 GB); a longer row runs alone
 TOKEN_BUDGET = 4096
-# the most patches a vision encoder call reads: pictures and videos of one patch grid are encoded together up to it
-VISION_PATCHES = 32768
 
 
 def _glibc():
@@ -265,32 +263,16 @@ class D1Pipeline:
         return [keys for keys in passes if keys]
 
     def _encode_media(self, requests: Sequence[Prepared]) -> dict[int, np.ndarray]:
-        """Every media item's features [tokens, D], by `id(item)`. Pictures and videos of one patch grid go through
-        the vision encoder together, up to `VISION_PATCHES` patches a call; clips one at a time."""
-        items = list({id(item): item for req in requests for row in req.rows for item in row.media}.values())
+        """Every media item's features [tokens, D], by `id(item)`, one item an encoder call: encoding pictures of one
+        size together measured no faster on CPU (the encoder already fills the cores)."""
         features: dict[int, np.ndarray] = {}
-        for item in items:
-            if item.kind == "audio":
-                out = self.requests["audio_encoder"].infer([item.inputs])[0]
-                features[id(item)] = np.array(out).reshape(-1, out.shape[-1])
-        grids: dict[tuple, list[M.MediaItem]] = {}
-        for item in items:
-            if item.kind != "audio":
-                grids.setdefault(item.inputs.shape[1:], []).append(item)
-        for (height, width, _), group in grids.items():
-            per_call = max(1, VISION_PATCHES // (height * width))  # patch grids (a picture is one) a call reads
-            chunk: list[M.MediaItem] = []
-            for item in group + [None]:
-                if item is None or (chunk and sum(len(c.inputs) for c in chunk) + len(item.inputs) > per_call):
-                    if chunk:
-                        out = np.array(self.requests["vision_embeddings"].infer(
-                            [np.concatenate([c.inputs for c in chunk])])[0])
-                        split = np.cumsum([len(c.inputs) for c in chunk])[:-1]
-                        for c, part in zip(chunk, np.split(out, split)):
-                            features[id(c)] = part.reshape(-1, part.shape[-1])
-                    chunk = []
-                if item is not None:
-                    chunk.append(item)
+        for req in requests:
+            for row in req.rows:
+                for item in row.media:
+                    if id(item) not in features:
+                        part = "audio_encoder" if item.kind == "audio" else "vision_embeddings"
+                        out = self.requests[part].infer([item.inputs])[0]
+                        features[id(item)] = np.array(out).reshape(-1, out.shape[-1])
         return features
 
     def _attention_inputs(self, rows: list[P.Row], offsets: np.ndarray) -> dict:
