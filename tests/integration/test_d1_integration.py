@@ -2,7 +2,8 @@
 cards' examples, at each exported weight format, and through the server.
 
 Exports are found as TEST_MODEL_PATH/<name>-<format> (`src.engine.openvino.d1.export`), e.g. d1-2B-int8; a missing
-one skips. The reference answers (tests/data/d1/reference_answers_*.json) are d1's fp32 PyTorch outputs.
+one skips. They run on OPENARC_TEST_DEVICE (CPU by default). The reference answers
+(tests/data/d1/reference_answers_*.json) are d1's fp32 PyTorch outputs.
 """
 
 import base64
@@ -31,6 +32,7 @@ TOLERANCE = {
     "int8": {"decisions": 1.0, "probability": 0.05, "edge": 0.02},
     "int4": {"decisions": 0.9, "probability": 0.25, "edge": 0.08},  # d1-Omni int4: a box edge moves 0.063
 }
+DEVICE = os.getenv("OPENARC_TEST_DEVICE", "CPU")
 # fp16 weights run as fp32 on a CPU without bf16: d1-Omni-2B then peaks past 14 GB
 FP16_MEMORY_GB = 20
 
@@ -47,13 +49,13 @@ def pipeline(name: str, fmt: str) -> D1Pipeline:
     if not (folder / "openvino_language_model.xml").exists():
         pytest.skip(f"no export at {folder}")
     memory_gb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
-    if fmt == "fp16" and memory_gb < FP16_MEMORY_GB and not runs_bf16():
+    if fmt == "fp16" and DEVICE.startswith("CPU") and memory_gb < FP16_MEMORY_GB and not runs_bf16():
         pytest.skip(f"fp16 on a CPU without bf16 needs about {FP16_MEMORY_GB} GB of memory, this machine has "
                     f"{memory_gb:.0f}")
     if (name, fmt) not in _pipelines:
         _pipelines.clear()  # one model in memory at a time: fp16 takes about 10 GB on a CPU without bf16
         gc.collect()
-        _pipelines[(name, fmt)] = D1Pipeline(folder)
+        _pipelines[(name, fmt)] = D1Pipeline(folder, DEVICE)
     return _pipelines[(name, fmt)]
 
 
@@ -133,7 +135,7 @@ def test_server_answers_system_one_calls():
 
     with TestClient(app) as client:
         load = {"model_path": str(folder), "model_name": "d1-test", "model_type": "d1", "engine": "openvino",
-                "device": "CPU", "model_config_blocks": {"system_one_config": {"score_readout": "mean"}}}
+                "device": DEVICE, "model_config_blocks": {"system_one_config": {"score_readout": "mean"}}}
         assert client.post("/openarc/load", json=load).status_code == 200
         for _ in range(120):
             status = client.get("/openarc/status").json()

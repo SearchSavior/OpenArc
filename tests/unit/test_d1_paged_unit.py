@@ -1,7 +1,11 @@
 """d1's attention layouts on PagedAttention (src/engine/openvino/d1/paged.py): what each token reads under them is
-d1's set attention exactly, and OpenVINO's CPU PagedAttention computes it as dense attention under d1's mask does."""
+d1's set attention exactly, and OpenVINO's PagedAttention computes it as dense attention under d1's mask does, on
+OPENARC_TEST_DEVICE (CPU by default; GPU runs in f16)."""
+
+import os
 
 import numpy as np
+import openvino as ov
 import pytest
 
 from src.engine.openvino.d1 import paged
@@ -70,11 +74,14 @@ def test_question_runs_split_the_questions_after_the_state():
 # --------------------------------------------------------------------------- #
 
 HEADS, KV_HEADS, HEAD_DIM, SLIDING = 4, 2, 16, 24
+DEVICE = os.getenv("OPENARC_TEST_DEVICE", "CPU")
+# CPU runs it in f32, exactly; other devices at their own precision (f16 on GPU)
+PROPERTIES, TOLERANCE = (({"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}, 2e-5)
+                         if DEVICE.startswith("CPU") else ({"KV_CACHE_PRECISION": "f16"}, 5e-3))
 
 
 def attention_graph(tmp_path, sliding_window: int):
     """One stand-in op over packed q, k, v and a layout, saved and read back as the engine reads an export."""
-    import openvino as ov
     import openvino.opset13 as ops
 
     def parameter(name, dtype, shape):
@@ -95,7 +102,7 @@ def attention_graph(tmp_path, sliding_window: int):
     core = ov.Core()
     model = paged.read_model(core, tmp_path / "attention.xml", KV_HEADS, HEAD_DIM)
     assert sum(op.get_type_name() == "PagedAttentionExtension" for op in model.get_ops()) == 1
-    return core.compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"})
+    return core.compile_model(model, DEVICE, PROPERTIES)
 
 
 def dense(q, k, v, mask):
@@ -109,7 +116,7 @@ def dense(q, k, v, mask):
 
 
 @pytest.mark.parametrize("kind", ["set", "window"])
-def test_cpu_paged_attention_matches_dense_attention_under_the_mask(tmp_path, kind):
+def test_paged_attention_matches_dense_attention_under_the_mask(tmp_path, kind):
     compiled = attention_graph(tmp_path, SLIDING if kind == "window" else 0)
     block_size = compiled.input("value_cache").get_partial_shape()[2].get_length()
     rng = np.random.default_rng(0)
@@ -121,11 +128,14 @@ def test_cpu_paged_attention_matches_dense_attention_under_the_mask(tmp_path, ki
     feed = {name: inputs[name] for name in paged.CONTROL}
     if kind == "set":
         feed["token_type_ids"] = inputs["token_type_ids"]
-    cache = np.zeros((layout.blocks, KV_HEADS, block_size, HEAD_DIM), np.float32)
+    # each cache as the device lays it out (GPU transposes the keys); every block read is written first
+    caches = {name: ov.Tensor(port.get_element_type(), [layout.blocks, *(d.get_length() for d in
+                                                                         list(port.get_partial_shape())[1:])])
+              for name in ("key_cache", "value_cache") for port in [compiled.input(name)]}
     out = compiled({**feed, "q": q[gather].reshape(len(gather), -1), "k": k[gather].reshape(len(gather), -1),
-                    "v": v[gather].reshape(len(gather), -1), "key_cache": cache, "value_cache": cache.copy()})[0]
+                    "v": v[gather].reshape(len(gather), -1), **caches})[0]
     out = out[inputs["scatter"]].reshape(TOKENS, HEADS, HEAD_DIM)
     for offset, length, state, question_ids in ROWS:
         mask = set_mask(length, state, question_ids) if kind == "set" else window_mask(length, SLIDING)
         row = slice(offset, offset + length)
-        np.testing.assert_allclose(out[row], dense(q[row], k[row], v[row], mask), atol=2e-5)
+        np.testing.assert_allclose(out[row], dense(q[row], k[row], v[row], mask), atol=TOLERANCE)

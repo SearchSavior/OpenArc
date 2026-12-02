@@ -116,10 +116,12 @@ class D1Pipeline:
         if self.logmel is not None and "audio_encoder" not in self.compiled:
             raise FileNotFoundError(f"{self.dir} has no openvino_audio_encoder_model.xml")
         self.requests = {part: model.create_infer_request() for part, model in self.compiled.items()}
-        cache = self.compiled["language"].input("value_cache")  # [blocks, kv heads, block size, head dim]
-        self._cache_type, self._cache_block = cache.get_element_type(), [d.get_length() for d in
-                                                                         list(cache.get_partial_shape())[1:]]
-        self.block_size = self._cache_block[1]
+        # each cache's type and block shape as the plugin compiled it: CPU [kv heads, block, head dim] for both, GPU
+        # [kv heads, head dim, block] for keys
+        self._caches = {name: (port.get_element_type(), [d.get_length() for d in list(port.get_partial_shape())[1:]])
+                        for name in ("key_cache", "value_cache")
+                        for port in [self.compiled["language"].input(name)]}
+        self.block_size = self._caches["value_cache"][1][1]  # values are [blocks, kv heads, block, head dim]
         self._lock = threading.Lock()
 
     @property
@@ -285,9 +287,9 @@ class D1Pipeline:
                   for name, value in layout.inputs(int(offsets[-1])).items()}
         del inputs["window_token_type_ids"]  # sliding layers are causal
         # scratch the pass writes before it reads (a few MB): every layer shares it, nothing outlives the pass
-        shape = [max(layout.blocks for layout in layouts.values()), *self._cache_block]
-        return {**inputs, "key_cache": ov.Tensor(self._cache_type, shape),
-                "value_cache": ov.Tensor(self._cache_type, shape)}
+        blocks = max(layout.blocks for layout in layouts.values())
+        return {**inputs, **{name: ov.Tensor(element_type, [blocks, *block])
+                             for name, (element_type, block) in self._caches.items()}}
 
     def _forward(self, requests: Sequence[Prepared], keys: list[tuple[int, int]], features: dict, slots_of: dict):
         """One pass over rows packed side by side: the language graph's logits at every answer slot and hidden

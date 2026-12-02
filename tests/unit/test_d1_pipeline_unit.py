@@ -54,10 +54,11 @@ class FakeCompiled:
     def release_memory(self):
         self.log.append(("released", self.part))
 
-    def input(self, name):  # the language graph's PagedAttention cache, as the CPU plugin compiles it
+    def input(self, name):  # the language graph's PagedAttention cache, as the GPU plugin compiles it: keys transposed
         import openvino as ov
 
-        return FakePort(ov.Type.f32, ov.PartialShape([-1, 2, 32, 16]))
+        shape = [-1, 2, 16, 32] if name == "key_cache" else [-1, 2, 32, 16]
+        return FakePort(ov.Type.f16, ov.PartialShape(shape))
 
 
 class FakePort:
@@ -156,7 +157,8 @@ def test_slot_index_points_at_each_rows_answer_slots(pipeline):
     assert lang["set_subsequence_begins"][1] == len(row.ids)  # the state view: the whole row, read both ways
     assert lang["set_token_type_ids"][:len(row.ids)].tolist() == [1] * len(row.ids)
     assert lang["window_gather"].tolist() == list(range(len(row.ids)))  # sliding layers: the row, causal
-    assert lang["key_cache"].shape[1:] == [2, 32, 16]
+    assert lang["key_cache"].shape[1:] == [2, 16, 32] and lang["value_cache"].shape[1:] == [2, 32, 16]
+    assert pipe.block_size == 32
 
 
 def test_rows_are_packed_side_by_side_without_padding(pipeline):

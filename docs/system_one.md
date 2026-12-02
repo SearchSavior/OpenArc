@@ -44,6 +44,13 @@ openarc load d1-2B
 
 See [Configuration](configure.md#d1-system-one) for the model's call defaults (`system_one_config`).
 
+**GPU** is untested. The graphs use only ops the GPU plugin implements, its PagedAttention included (token groups read both ways, and cache blocks shared within a call), and the engine sizes the cache as the device lays it out, but every number on this page is from CPU. Before serving on a GPU, run the attention and model checks there:
+
+```
+OPENARC_TEST_DEVICE=GPU pytest tests/unit/test_d1_paged_unit.py
+OPENARC_TEST_DEVICE=GPU TEST_MODEL_PATH=/mnt/models pytest tests/integration/test_d1_integration.py
+```
+
 ## The API
 
 `POST /v1/systemone` takes the request of Liquid's hosted API (`/decisions/v1/systemone`) and of the llama.cpp server (`/v1/systemone`), and returns the same response.
