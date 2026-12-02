@@ -145,19 +145,26 @@ It returns `{"model", "responses": [{"answers", "usage"}, ...]}` in order. Separ
 
 ## Performance
 
-Measured with `python -m src.engine.openvino.d1.bench` on a 4-vCPU Xeon VM (AVX-512 VNNI, no bf16 or AMX, 16 GB): the model card's speed columns, median of warm calls, one model a process. "Decisions" counts the answers whose decision (choice, level, value, count) matches d1's own fp32 PyTorch answers on the integration requests; "max diff" is the largest probability difference to them.
+Measured with `python -m src.engine.openvino.d1.bench` on a 4-vCPU Xeon VM (AMX and AVX-512 bf16, 16 GB): the model card's speed columns, median of warm calls, one model a process. "Decisions" counts the answers whose decision (choice, level, value, count) matches d1's own fp32 PyTorch answers on the integration requests; "max diff" is the largest probability difference to them.
 
 | Export | Disk | Peak memory | One question | 3 questions | 5K-token state | 384 px picture | Box | Boxes | 64 states in one call | Decisions | Max diff |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| d1-2B fp16 | 4.1 GB | 13.1 GB | 851 ms | 1.74 s | 61.0 s | 3.34 s | 3.71 s | 6.87 s | 1.9 / s | 19/19 | 0.0001 |
-| d1-2B int8 | 2.0 GB | 7.2 GB | 436 ms | 1.02 s | 42.3 s | 1.90 s | 2.10 s | 4.72 s | 3.4 / s | 19/19 | 0.005 |
-| d1-2B int4 | 1.4 GB | 6.0 GB | 322 ms | 0.81 s | 40.0 s | 1.73 s | 1.79 s | 4.70 s | 3.7 / s | 19/19 | 0.053 |
-| d1-Omni-2B int8 | 2.1 GB | 9.0 GB | 322 ms | 0.73 s | 43.9 s | 2.00 s | 2.30 s | 4.78 s | 3.3 / s | 27/27 | 0.028 |
-| d1-Omni-2B int4 | 1.5 GB | 7.9 GB | 384 ms | 1.07 s | 45.4 s | 1.75 s | 2.43 s | 4.92 s | 3.2 / s | 26/27 | 0.108 |
+| d1-2B fp16 | 4.1 GB | 9.7 GB | 205 ms | 355 ms | 11.5 s | 602 ms | 630 ms | 1.55 s | 11.2 / s | 19/19 | 0.004 |
+| d1-2B int8 | 2.0 GB | 5.8 GB | 189 ms | 343 ms | 10.8 s | 623 ms | 727 ms | 1.41 s | 12.4 / s | 19/19 | 0.010 |
+| d1-2B int4 | 1.4 GB | 4.8 GB | 156 ms | 298 ms | 10.6 s | 520 ms | 587 ms | 1.42 s | 11.7 / s | 19/19 | 0.063 |
+| d1-Omni-2B fp16 | 4.3 GB | 9.6 GB | 153 ms | 337 ms | 13.2 s | 632 ms | 789 ms | 1.75 s | 10.1 / s | 27/27 | 0.006 |
+| d1-Omni-2B int8 | 2.1 GB | 6.9 GB | 170 ms | 383 ms | 11.3 s | 623 ms | 693 ms | 1.48 s | 11.8 / s | 27/27 | 0.014 |
+| d1-Omni-2B int4 | 1.5 GB | 5.8 GB | 122 ms | 307 ms | 11.3 s | 677 ms | 747 ms | 1.48 s | 11.3 / s | 25/27 | 0.175 |
 
-- **Use int8 on CPU.** It keeps every decision, and with OpenVINO's dynamic quantization of activations (on by default for compressed weights) it runs 1.4 to 2 times as fast as fp16 at half the size. int4 is smaller and about as fast; on d1-Omni-2B it flipped two near ties of fp32 (a yes/no at 0.43, read 0.51; the model card ticket's team, billing 0.505 against shipping 0.478) and moved one box edge by 0.06.
-- **fp16 runs as fp32 on a CPU without bf16**, its weights expanded on first use: d1-Omni-2B fp16 peaks past the 16 GB of this machine and is not in the table (its answers match fp32 within 0.0002). Prefer fp16 on GPUs.
-- **Time grows with tokens**, about 7 ms a token here: the 5K-token state is compute-bound on 4 cores. Calls on a shared VM vary by up to 2x between runs.
+- **Use int8 or int4 on CPU.** Both keep d1-2B's decisions at half or a third of fp16's size and memory, and run as fast. On d1-Omni-2B, int4 flipped two near ties of fp32 (the model card ticket's team, billing 0.505 against shipping 0.478; a yes/no at 0.43, read 0.52) and moved one box edge by 0.07; int8 keeps every decision.
+- **fp16 needs bf16 hardware on CPU.** With AMX or AVX-512 bf16 (as here) OpenVINO computes in bf16; without, fp16 weights expand to fp32 on first use and d1-Omni-2B peaks past 16 GB. Prefer fp16 on GPUs.
+- **Time grows with tokens**, about 2 ms a token here: the 5K-token state is compute-bound on 4 cores. Calls on a shared VM vary by up to 2x between runs.
+
+### Memory
+
+Peak memory is mostly the weights, held twice: the IR file mapped from disk (page cache, which the system can drop under pressure) and the copy the plugin repacks for its kernels on first use. On d1-2B int8 that is 1.8 GB mapped and 1.6 GB repacked. On top, a pass needs memory for its activations, linear in its tokens (attention included, on PagedAttention): about 1 GB at 5K tokens.
+
+After a call whose largest pass held more than 2048 padded tokens, the pipeline releases the plugin's intermediate buffers, which would otherwise stay sized for the largest pass ever run, and after any call past 512 tokens it trims glibc's free memory; smaller calls skip both, which would cost them 10 to 30 ms. On d1-2B int8, after a 5K-token state and 40 requests of other lengths, the process holds 2.4 GB besides the mapped file, against 3.7 GB without either (and 4.0 GB with the dense-mask attention this replaced).
 
 ## How it works
 

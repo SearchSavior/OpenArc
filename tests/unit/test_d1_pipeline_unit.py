@@ -170,10 +170,17 @@ def test_answers_do_not_depend_on_batching(pipeline):
     many_passes = run(pipe, *reqs)
     assert sum(p == "language" for p, _ in FakeCore.log) > passes == 1
     assert json.dumps(one_pass) == json.dumps(many_passes)
-    # each call hands back its buffers once, after its last pass
-    assert [entry for entry in FakeCore.log if entry[0] == "released"] == [
-        ("released", part) for part in ("text_embeddings", "language", "vision_embeddings")]
-    assert FakeCore.log[-1][0] == "released"
+    assert not any(entry[0] == "released" for entry in FakeCore.log)  # small calls keep their buffers
+
+
+def test_large_calls_hand_back_their_buffers(pipeline, monkeypatch):
+    pipe = pipeline()
+    monkeypatch.setattr(pipeline_module, "TRIM_TOKENS", 16)
+    monkeypatch.setattr(pipeline_module, "RELEASE_TOKENS", 16)
+    run(pipe, TICKET)
+    released = [entry for entry in FakeCore.log if entry[0] == "released"]
+    assert released == [("released", part) for part in ("text_embeddings", "language", "vision_embeddings")]
+    assert FakeCore.log[-1][0] == "released"  # once, after the last pass
 
 
 def test_questions_pack_set_size_to_a_row(pipeline):

@@ -38,6 +38,9 @@ from src.server.schemas.modeling.contract_d1 import (
 )
 
 PARTS = ("text_embeddings", "language", "vision_embeddings", "audio_encoder")
+# after a call whose largest pass held more padded tokens than these, glibc's free memory is trimmed and the plugin's
+# buffers are released (`D1Pipeline._release_memory`); smaller calls skip them: they would cost 10 to 30 ms
+TRIM_TOKENS, RELEASE_TOKENS = 512, 2048
 
 
 def _glibc():
@@ -215,11 +218,14 @@ class D1Pipeline:
         slots_of = {}  # (request, question) -> each slot's readout result, in order
         with self._lock:
             features: dict[int, np.ndarray] = {}
+            batches = self._batches(requests, rows)
             try:
-                for batch in self._batches(requests, rows):
+                for batch in batches:
                     self._forward(requests, batch, features, slots_of)
             finally:
-                self._release_memory()
+                padded = max((len(b) * max(len(requests[i].rows[r].ids) for i, r in b) for b in batches), default=0)
+                if padded > TRIM_TOKENS:
+                    self._release_memory(plugin=padded > RELEASE_TOKENS)
         out = []
         for i, req in enumerate(requests):
             answers = {name: self._answer(req, k, slots_of[(i, k)]) for k, name in enumerate(req.names)}
@@ -227,12 +233,12 @@ class D1Pipeline:
                         "usage": {"input_tokens": sum(len(row.ids) for row in req.rows), "output_tokens": 0}})
         return out
 
-    def _release_memory(self) -> None:
-        """Hand back what a call's passes held: the plugin keeps intermediate buffers sized for the largest pass it
-        ran (about 1 GB after a 5K-token state), and glibc keeps freed memory in its arenas. Reallocating them each
-        call costs nothing measurable."""
-        for compiled in self.compiled.values():
-            compiled.release_memory()
+    def _release_memory(self, plugin: bool) -> None:
+        """Hand back what a call held: glibc's free memory in its arenas, and with `plugin` the intermediate buffers
+        the plugin keeps sized for the largest pass it ran (about 1 GB after a 5K-token state)."""
+        if plugin:
+            for compiled in self.compiled.values():
+                compiled.release_memory()
         if _LIBC is not None:
             _LIBC.malloc_trim(0)
 
