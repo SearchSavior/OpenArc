@@ -40,7 +40,7 @@ class FakeRequest:
         logits = np.zeros((len(slots), 130000), np.float32)
         logits[np.arange(len(slots)), (np.abs(flat[slots]).astype(np.int64) % 5)] = 5.0
         hidden = np.zeros((b, t, HIDDEN), np.float32)
-        hidden[:, :, 0] = np.arange(t)[None] / 100  # a position's own value, whatever the batch's width
+        hidden[:, :, 0] = inputs["position_ids"] / 100  # a token's place in its row, wherever the row is packed
         return {"logits": logits, "last_hidden_state": hidden}
 
 
@@ -150,14 +150,41 @@ def test_slot_index_points_at_each_rows_answer_slots(pipeline):
     req = pipe.prepare(SystemOneInput.model_validate(TICKET))
     pipe.run([req])
     lang = next(i for p, i in FakeCore.log if p == "language")
-    width = lang["inputs_embeds"].shape[1]
     want = [end for row in req.rows for ends in row.ends for end in ends]
-    assert list(lang["slot_index"]) == want and all(s < width for s in want)
+    assert list(lang["slot_index"]) == want and all(s < lang["inputs_embeds"].shape[1] for s in want)
     row = req.rows[0]
     assert lang["set_subsequence_begins"][1] == len(row.ids)  # the state view: the whole row, read both ways
     assert lang["set_token_type_ids"][:len(row.ids)].tolist() == [1] * len(row.ids)
     assert lang["window_gather"].tolist() == list(range(len(row.ids)))  # sliding layers: the row, causal
     assert lang["key_cache"].shape[1:] == [2, 32, 16]
+
+
+def test_rows_are_packed_side_by_side_without_padding(pipeline):
+    pipe = pipeline()
+    reqs = [pipe.prepare(SystemOneInput.model_validate(materialize(r)))
+            for r in (TICKET, {**TICKET, "state": "Another, much longer state " * 20}, PICTURE)]
+    pipe.run(reqs)
+    lang = next(i for p, i in FakeCore.log if p == "language")
+    lengths = [len(row.ids) for req in reqs for row in req.rows]
+    assert lang["inputs_embeds"].shape[:2] == (1, sum(lengths))  # one sequence, every token real
+    assert lang["row_ids"][0].tolist() == [r for r, n in enumerate(lengths) for _ in range(n)]
+    assert lang["position_ids"][0].tolist() == [i for n in lengths for i in range(n)]
+    offsets = np.cumsum([0] + lengths)
+    want = [offsets[b] + end for b, row in enumerate(row for req in reqs for row in req.rows)
+            for ends in row.ends for end in ends]
+    assert lang["slot_index"].tolist() == want
+
+
+def test_pictures_of_one_size_are_encoded_together(pipeline, monkeypatch):
+    pipe = pipeline()
+    other = {**PICTURE, "images": ["@moving_square_0.png"], "questions": {"n": {"type": "noul", "instructions": "x"}}}
+    run(pipe, PICTURE, PICTURE, other)
+    calls = [i[0].shape for p, i in FakeCore.log if p == "vision_embeddings"]
+    assert sorted(c[0] for c in calls) == [1, 2]  # the two shapes pictures together, the other picture alone
+    FakeCore.log.clear()
+    monkeypatch.setattr(pipeline_module, "VISION_PATCHES", calls[0][1] * calls[0][2])  # one picture a call
+    run(pipe, PICTURE, PICTURE)
+    assert [i[0].shape[0] for p, i in FakeCore.log if p == "vision_embeddings"] == [1, 1]
 
 
 def test_answers_do_not_depend_on_batching(pipeline):

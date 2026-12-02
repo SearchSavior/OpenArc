@@ -33,9 +33,8 @@ CONTROL = ("past_lens", "subsequence_begins", "block_indices", "block_indices_be
 
 @dataclass
 class Layout:
-    """The PagedAttention sequences of a batch, over its rows' flat token indices (`row * width + position`)."""
+    """The PagedAttention sequences of a pass, over the indices of its packed tokens."""
 
-    width: int
     block_size: int
     gather: list[int] = field(default_factory=list)  # each PA token's flat index
     token_type_ids: list[int] = field(default_factory=list)  # 1 in a bidirectional group
@@ -70,9 +69,10 @@ class Layout:
         lengths = np.diff(self.subsequence_begins)
         return int(max(p + n for p, n in zip(self.past_lens, lengths))) if len(lengths) else 0
 
-    def inputs(self, rows: int) -> dict[str, np.ndarray]:
-        """The layout as graph inputs: gather and scatter (int64), the control inputs (int32), token types."""
-        scatter = np.zeros(rows * self.width, dtype=np.int64)
+    def inputs(self, tokens: int) -> dict[str, np.ndarray]:
+        """The layout as graph inputs over a pass of `tokens` tokens: gather and scatter (int64), the control inputs
+        (int32), token types."""
+        scatter = np.zeros(tokens, dtype=np.int64)
         for flat, at in self.kept.items():
             scatter[flat] = at
         return {"gather": np.array(self.gather, np.int64), "scatter": scatter,
@@ -94,13 +94,12 @@ def question_runs(question_ids: Sequence[int], state_length: int) -> list[tuple[
     return runs
 
 
-def layouts(rows: Sequence[tuple[int, int, Sequence[int]]], width: int, block_size: int) -> dict[str, Layout]:
-    """The `set` (full-attention) and `window` (sliding-attention) layouts of a batch of rows, each row
-    (length, state length, question_ids)."""
-    full, window = Layout(width, block_size), Layout(width, block_size)
-    for r, (length, state, question_ids) in enumerate(rows):
-        base = r * width
-        row = list(range(base, base + length))
+def layouts(rows: Sequence[tuple[int, int, int, Sequence[int]]], block_size: int) -> dict[str, Layout]:
+    """The `set` (full-attention) and `window` (sliding-attention) layouts of a pass's rows, each row
+    (offset, length, state length, question_ids): its tokens are `offset` to `offset + length` of the pass."""
+    full, window = Layout(block_size), Layout(block_size)
+    for offset, length, state, question_ids in rows:
+        row = list(range(offset, offset + length))
         window.sequence(row, keep=row)
         runs = question_runs(question_ids, state)
         if len(runs) == 1:  # a lone question reads its whole row both ways: the state view alone
@@ -116,10 +115,10 @@ def layouts(rows: Sequence[tuple[int, int, Sequence[int]]], width: int, block_si
 
 
 def visible(layout: Layout, sliding_window: int = 0) -> set[tuple[int, int]]:
-    """The (query, key) flat-index pairs PagedAttention attends under `layout`, for the kept outputs: what the CPU
+    """The (query, key) token pairs PagedAttention attends under `layout`, for the kept outputs: what the CPU
     kernel reads, causally, groups extended both ways, a sliding window counting back from the causal end. A
     reference for tests."""
-    owner = {}  # (block, slot) -> flat index written there
+    owner = {}  # (block, slot) -> the token written there
     seqs = list(zip(layout.subsequence_begins, layout.subsequence_begins[1:], layout.past_lens,
                     layout.block_indices_begins))
     for begin, end, past, blocks_at in seqs:

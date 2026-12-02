@@ -4,8 +4,9 @@
     pipeline.system_one([SystemOneInput(state="...", questions={...})])
 
 A request is prepared on its own (`prepare`: its questions checked against the checkpoint, its media decoded), so a
-bad one fails alone; prepared requests then run together (`run`): their rows are batched by length under a token
-budget, each batch is one pass of the language graph, and every answer is read off its slots.
+bad one fails alone; prepared requests then run together (`run`): their media are encoded, pictures of one size
+together, and their rows are packed side by side, with no padding, into passes of the language graph under a token
+budget; every answer is read off its slots.
 """
 
 from __future__ import annotations
@@ -38,9 +39,11 @@ from src.server.schemas.modeling.contract_d1 import (
 )
 
 PARTS = ("text_embeddings", "language", "vision_embeddings", "audio_encoder")
-# after a call whose largest pass held more padded tokens than these, glibc's free memory is trimmed and the plugin's
+# after a call whose largest pass held more tokens than these, glibc's free memory is trimmed and the plugin's
 # buffers are released (`D1Pipeline._release_memory`); smaller calls skip them: they would cost 10 to 30 ms
 TRIM_TOKENS, RELEASE_TOKENS = 512, 2048
+# the most patches a vision encoder call reads: pictures and videos of one patch grid are encoded together up to it
+VISION_PATCHES = 32768
 
 
 def _glibc():
@@ -87,7 +90,6 @@ class D1Pipeline:
         self.calibration = A.Calibration.load(calibration) if calibration.exists() else None
         self.token_budget = token_budget
         self.max_tokens = self.config.get("text_config", {}).get("max_position_embeddings", 128000)
-        self.pad_id = self.tok.token_id("<|pad|>") or 0
         self.media_ids = {kind: self.tok.token_id(self.media_settings.tokens[kind]) for kind in M.KINDS}
 
         core = ov.Core()
@@ -214,18 +216,17 @@ class D1Pipeline:
         return self.run([self.prepare(r, options) for r in requests])
 
     def run(self, requests: Sequence[Prepared]) -> list[dict]:
-        rows = [(i, r) for i, req in enumerate(requests) for r in range(len(req.rows))]
         slots_of = {}  # (request, question) -> each slot's readout result, in order
         with self._lock:
-            features: dict[int, np.ndarray] = {}
-            batches = self._batches(requests, rows)
+            passes = self._passes(requests)
             try:
-                for batch in batches:
-                    self._forward(requests, batch, features, slots_of)
+                features = self._encode_media(requests)
+                for keys in passes:
+                    self._forward(requests, keys, features, slots_of)
             finally:
-                padded = max((len(b) * max(len(requests[i].rows[r].ids) for i, r in b) for b in batches), default=0)
-                if padded > TRIM_TOKENS:
-                    self._release_memory(plugin=padded > RELEASE_TOKENS)
+                largest = max((sum(len(requests[i].rows[r].ids) for i, r in keys) for keys in passes), default=0)
+                if largest > TRIM_TOKENS:
+                    self._release_memory(plugin=largest > RELEASE_TOKENS)
         out = []
         for i, req in enumerate(requests):
             answers = {name: self._answer(req, k, slots_of[(i, k)]) for k, name in enumerate(req.names)}
@@ -242,72 +243,94 @@ class D1Pipeline:
         if _LIBC is not None:
             _LIBC.malloc_trim(0)
 
-    def _batches(self, requests: Sequence[Prepared], rows: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
-        """Rows right-padded into batches of at most `token_budget` padded tokens: a request's rows together unless
-        they alone pass the budget, requests of similar length together, shortest first."""
-        length = {key: len(requests[key[0]].rows[key[1]].ids) for key in rows}
-        own: dict[int, list[tuple[int, int]]] = {}
-        for key in sorted(rows, key=length.get):
-            own.setdefault(key[0], []).append(key)
-        batches: list[list[tuple[int, int]]] = [[]]
-        for group in sorted(own.values(), key=lambda g: length[g[-1]]):
-            if batches[-1] and length[group[-1]] * (len(batches[-1]) + len(group)) > self.token_budget:
-                batches.append([])
-            for key in group:
-                if batches[-1] and length[key] * (len(batches[-1]) + 1) > self.token_budget:
-                    batches.append([])
-                batches[-1].append(key)
-        return [b for b in batches if b]
+    def _passes(self, requests: Sequence[Prepared]) -> list[list[tuple[int, int]]]:
+        """The rows, as (request, row), packed into passes of at most `token_budget` tokens in request order: a
+        request's rows share a pass unless they alone pass the budget, and a row past it has a pass of its own."""
+        passes: list[list[tuple[int, int]]] = [[]]
+        size = 0
+        for i, req in enumerate(requests):
+            lengths = [len(row.ids) for row in req.rows]
+            if passes[-1] and size + sum(lengths) > self.token_budget:
+                passes.append([])
+                size = 0
+            for r, length in enumerate(lengths):
+                if passes[-1] and size + length > self.token_budget:
+                    passes.append([])
+                    size = 0
+                passes[-1].append((i, r))
+                size += length
+        return [keys for keys in passes if keys]
 
-    def _encode(self, item: M.MediaItem) -> np.ndarray:
-        """An item's features [tokens, D] from its encoder."""
-        part = "audio_encoder" if item.kind == "audio" else "vision_embeddings"
-        out = self.requests[part].infer([item.inputs])
-        return np.array(out[0]).reshape(-1, out[0].shape[-1])
+    def _encode_media(self, requests: Sequence[Prepared]) -> dict[int, np.ndarray]:
+        """Every media item's features [tokens, D], by `id(item)`. Pictures and videos of one patch grid go through
+        the vision encoder together, up to `VISION_PATCHES` patches a call; clips one at a time."""
+        items = list({id(item): item for req in requests for row in req.rows for item in row.media}.values())
+        features: dict[int, np.ndarray] = {}
+        for item in items:
+            if item.kind == "audio":
+                out = self.requests["audio_encoder"].infer([item.inputs])[0]
+                features[id(item)] = np.array(out).reshape(-1, out.shape[-1])
+        grids: dict[tuple, list[M.MediaItem]] = {}
+        for item in items:
+            if item.kind != "audio":
+                grids.setdefault(item.inputs.shape[1:], []).append(item)
+        for (height, width, _), group in grids.items():
+            per_call = max(1, VISION_PATCHES // (height * width))  # patch grids (a picture is one) a call reads
+            chunk: list[M.MediaItem] = []
+            for item in group + [None]:
+                if item is None or (chunk and sum(len(c.inputs) for c in chunk) + len(item.inputs) > per_call):
+                    if chunk:
+                        out = np.array(self.requests["vision_embeddings"].infer(
+                            [np.concatenate([c.inputs for c in chunk])])[0])
+                        split = np.cumsum([len(c.inputs) for c in chunk])[:-1]
+                        for c, part in zip(chunk, np.split(out, split)):
+                            features[id(c)] = part.reshape(-1, part.shape[-1])
+                    chunk = []
+                if item is not None:
+                    chunk.append(item)
+        return features
 
-    def _attention_inputs(self, rows: list[P.Row], width: int) -> dict:
-        """The PagedAttention layouts of a batch (`paged.layouts`) as language graph inputs, with the cache."""
+    def _attention_inputs(self, rows: list[P.Row], offsets: np.ndarray) -> dict:
+        """The PagedAttention layouts of a pass (`paged.layouts`) as language graph inputs, with the cache."""
         import openvino as ov
 
-        layouts = paged.layouts([(len(row.ids), row.state_length, row.question_ids) for row in rows], width,
-                                self.block_size)
+        layouts = paged.layouts([(offset, len(row.ids), row.state_length, row.question_ids)
+                                 for offset, row in zip(offsets, rows)], self.block_size)
         inputs = {f"{kind}_{name}": value for kind, layout in layouts.items()
-                  for name, value in layout.inputs(len(rows)).items()}
+                  for name, value in layout.inputs(int(offsets[-1])).items()}
         del inputs["window_token_type_ids"]  # sliding layers are causal
         # scratch the pass writes before it reads (a few MB): every layer shares it, nothing outlives the pass
         shape = [max(layout.blocks for layout in layouts.values()), *self._cache_block]
         return {**inputs, "key_cache": ov.Tensor(self._cache_type, shape),
                 "value_cache": ov.Tensor(self._cache_type, shape)}
 
-    def _forward(self, requests: Sequence[Prepared], batch: list[tuple[int, int]], features: dict, slots_of: dict):
-        """One pass over a batch of rows: the language graph's logits at every answer slot and hidden states."""
-        rows = [requests[i].rows[r] for i, r in batch]
-        width = max(len(row.ids) for row in rows)
-        ids = np.full((len(rows), width), self.pad_id, dtype=np.int64)
-        mask = np.zeros_like(ids)
-        for b, row in enumerate(rows):
-            ids[b, :len(row.ids)], mask[b, :len(row.ids)] = row.ids, 1
+    def _forward(self, requests: Sequence[Prepared], keys: list[tuple[int, int]], features: dict, slots_of: dict):
+        """One pass over rows packed side by side: the language graph's logits at every answer slot and hidden
+        states."""
+        rows = [requests[i].rows[r] for i, r in keys]
+        lengths = [len(row.ids) for row in rows]
+        offsets = np.cumsum([0] + lengths)  # each row's first token, then the pass's size
+        ids = np.concatenate([np.asarray(row.ids, dtype=np.int64) for row in rows])[None]
         embeds = np.array(self.requests["text_embeddings"].infer([ids])[0], dtype=np.float32)
         for b, row in enumerate(rows):
             for kind in M.KINDS:
                 items = [item for item in row.media if item.kind == kind]
                 if not items:
                     continue
-                for item in items:
-                    if id(item) not in features:
-                        features[id(item)] = self._encode(item)
                 values = np.concatenate([features[id(item)] for item in items])
-                at = np.flatnonzero(ids[b] == self.media_ids[kind])
+                at = offsets[b] + np.flatnonzero(np.asarray(row.ids) == self.media_ids[kind])
                 if len(at) != len(values):
                     raise RuntimeError(f"{len(at)} {kind} placeholders for {len(values)} features")
-                embeds[b, at] = values
-        slots = [(b, key, k, end) for b, (key, row) in enumerate(zip(batch, rows))
+                embeds[0, at] = values
+        slots = [(b, key, k, end) for b, (key, row) in enumerate(zip(keys, rows))
                  for k, ends in enumerate(row.ends) for end in ends]
         out = self.requests["language"].infer({
-            "inputs_embeds": embeds, "attention_mask": mask,
-            "slot_index": np.array([b * width + end for b, _, _, end in slots], dtype=np.int64),
-            **self._attention_inputs(rows, width)}, share_inputs=True)
-        logits, hidden = out["logits"], out["last_hidden_state"]
+            "inputs_embeds": embeds,
+            "row_ids": np.repeat(np.arange(len(rows), dtype=np.int64), lengths)[None],
+            "position_ids": np.concatenate([np.arange(n, dtype=np.int64) for n in lengths])[None],
+            "slot_index": np.array([offsets[b] + end for b, _, _, end in slots], dtype=np.int64),
+            **self._attention_inputs(rows, offsets)}, share_inputs=True)
+        logits, hidden = out["logits"], out["last_hidden_state"][0]
         for j, (b, (i, r), k, end) in enumerate(slots):
             q_index = rows[b].first + k
             q = requests[i].questions[q_index]
@@ -316,12 +339,13 @@ class D1Pipeline:
             if isinstance(readout, P.Codes):
                 got.append(A.option_probabilities(readout, logits[j], self.calibration))
             else:  # a read's start, then its end: both read when the end arrives
-                got.append(hidden[b, end].copy())
+                got.append(hidden[offsets[b] + end].copy())
                 if len(got) == 2:
                     positions = requests[i].positions[r]
                     valid = np.array(positions.pointer_mask)
                     cap = P.SPAN_CAPS[q.type]
-                    span_logits = A.span_logits(got[0], got[1], hidden[b, :len(valid)], valid)
+                    states = hidden[offsets[b]:offsets[b] + len(valid)]
+                    span_logits = A.span_logits(got[0], got[1], states, valid)
                     (first, last), found = A.best_span(span_logits, cap)
                     slots_of[(i, q_index)] = {**positions.read(first, last, cap), "found": found}
 

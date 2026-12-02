@@ -81,14 +81,22 @@ def rope_frequencies(text_config) -> dict[str, torch.Tensor]:
     return out
 
 
-def short_conv(conv_module: nn.Module, hidden: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-    """LFM3's gated short convolution, causal over the whole row: padded positions zeroed first."""
-    hidden = hidden * attention_mask[:, :, None].to(hidden.dtype)
+def short_conv(conv_module: nn.Module, hidden: torch.Tensor, row_ids: torch.Tensor) -> torch.Tensor:
+    """LFM3's gated short convolution, causal within each packed row: a tap that reaches back into the row before
+    reads nothing (as LFM3's `seq_idx` packing does), so rows run side by side with no padding between them."""
     b_gate, c_gate, x = conv_module.in_proj(hidden).transpose(-1, -2).chunk(3, dim=-2)
     conv = conv_module.conv
     weight, bias = (conv.weight, conv.bias) if isinstance(conv, nn.Conv1d) else (conv, None)
-    gated = b_gate * x
-    out = F.conv1d(F.pad(gated, (weight.shape[-1] - 1, 0)), weight.to(gated.dtype), bias, groups=gated.shape[1])
+    gated = b_gate * x  # [B, C, T]
+    weight = weight.to(gated.dtype).reshape(weight.shape[0], weight.shape[-1])  # [C, L], the last tap the token's own
+    taps = weight.shape[-1]
+    out = gated * weight[:, taps - 1:]
+    for back in range(1, taps):
+        earlier = F.pad(gated, (back, 0))[..., :-back]
+        same_row = row_ids == F.pad(row_ids, (back, 0), value=-1)[..., :-back]
+        out = out + earlier * same_row[:, None].to(gated.dtype) * weight[:, taps - 1 - back:taps - back]
+    if bias is not None:
+        out = out + bias.to(gated.dtype)[:, None]
     return conv_module.out_proj((c_gate * out).transpose(-1, -2).contiguous())
 
 
@@ -151,18 +159,19 @@ def attention(attn: nn.Module, op: PagedAttention, hidden: torch.Tensor, cos: to
 
 
 class LanguageModel(nn.Module):
-    """d1's language model over a right-padded batch of packed rows, `[state][q1]..[qN]`, in one pass.
+    """d1's language model over packed rows, `[state][q1]..[qN]` each, side by side in one sequence, in one pass.
 
     - full-attention layers: d1's "set" attention on PagedAttention under the `set` layout (`paged.layouts`): a state
       token sees the state and every question, a question token the state and its own question, both ways.
     - sliding-attention layers: causal within the window, on PagedAttention under the `window` layout.
-    - conv layers: causal, padded positions zeroed.
+    - conv layers: causal within each row.
 
-    Inputs: inputs_embeds [B, T, D] (media features merged in), attention_mask [B, T], slot_index [S]
-    (`row * T + position`), key_cache and value_cache (PagedAttention's, scratch every layer writes and reads within
-    the pass), and each layout's inputs (`paged.Layout.inputs`), `set_*` and `window_*`, the window layout without
-    token types. Outputs: logits [S, V], the LM head at the answer slots only; last_hidden_state [B, T, D], the
-    final hidden states the pointer reads of text, number and date answers score."""
+    Inputs: inputs_embeds [B, T, D] (media features merged in; the engine packs every row into B = 1), row_ids [B, T]
+    (each token's row), position_ids [B, T] (each token's place in its row), slot_index [S] (flat indices of the
+    answer slots), key_cache and value_cache (PagedAttention's, scratch every layer writes and reads within the pass),
+    and each layout's inputs (`paged.Layout.inputs`), `set_*` and `window_*`, the window layout without token types.
+    Outputs: logits [S, V], the LM head at the answer slots only; last_hidden_state [B, T, D], the final hidden states
+    the pointer reads of text, number and date answers score."""
 
     def __init__(self, language_model: nn.Module, lm_head: nn.Module, text_config):
         super().__init__()
@@ -174,7 +183,7 @@ class LanguageModel(nn.Module):
         self.inv_freq = rope_frequencies(text_config)
         self.paged = nn.ModuleDict({"full_attention": SetAttention(), "sliding_attention": WindowAttention()})
 
-    def forward(self, inputs_embeds, attention_mask, slot_index, key_cache, value_cache,
+    def forward(self, inputs_embeds, row_ids, position_ids, slot_index, key_cache, value_cache,
                 set_gather, set_scatter, set_past_lens, set_subsequence_begins, set_block_indices,
                 set_block_indices_begins, set_max_context_len, set_token_type_ids,
                 window_gather, window_scatter, window_past_lens, window_subsequence_begins, window_block_indices,
@@ -187,18 +196,17 @@ class LanguageModel(nn.Module):
             "sliding_attention": {"gather": window_gather, "scatter": window_scatter,
                                   "controls": (window_past_lens, window_subsequence_begins, window_block_indices,
                                                window_block_indices_begins, window_max_context_len)}}
-        positions = torch.arange(t)
         rope = {}
         for layer_type, inv_freq in self.inv_freq.items():
-            freqs = (inv_freq[None, :, None] @ positions[None, None, :].float()).transpose(1, 2)
+            freqs = position_ids[:, :, None].float() * inv_freq[None, None, :]
             emb = torch.cat((freqs, freqs), dim=-1)
-            rope[layer_type] = (emb.cos()[:, :, None], emb.sin()[:, :, None])  # [1, T, 1, head_dim]
+            rope[layer_type] = (emb.cos()[:, :, None], emb.sin()[:, :, None])  # [B, T, 1, head_dim]
 
         hidden = inputs_embeds
         for layer, layer_type in zip(self.layers, self.layer_types):
             operator_input = layer.operator_norm(hidden)
             if layer_type == "conv":
-                out = short_conv(layer.conv, operator_input, attention_mask)
+                out = short_conv(layer.conv, operator_input, row_ids)
             else:
                 cos, sin = rope[layer_type]
                 out = attention(layer.self_attn, self.paged[layer_type], operator_input, cos, sin,
@@ -343,23 +351,23 @@ def parts(model, config) -> list[Part]:
     text = config.text_config
     body = model.model
     hidden = text.hidden_size
-    # two right-padded rows, one state and two questions each
-    rows = [(14, 6, [-1] * 6 + [1] * 4 + [2] * 4), (16, 8, [-1] * 8 + [1] * 4 + [2] * 4)]
-    attention_mask = torch.ones(2, 16, dtype=torch.int64)
-    attention_mask[0, 14:] = 0
+    # two packed rows, one state and two questions each
+    rows = [(0, 14, 6, [-1] * 6 + [1] * 4 + [2] * 4), (14, 16, 8, [-1] * 8 + [1] * 4 + [2] * 4)]
+    row_ids = torch.tensor([[r for r, (_, length, _, _) in enumerate(rows) for _ in range(length)]])
+    position_ids = torch.tensor([[i for _, length, _, _ in rows for i in range(length)]])
     cache = torch.zeros(4, text.num_key_value_heads, BLOCK_SIZE, text.head_dim)
-    language_inputs = {"inputs_embeds": (torch.randn(2, 16, hidden), (-1, -1, hidden)),
-                       "attention_mask": (attention_mask, (-1, -1)),
-                       "slot_index": (torch.tensor([9, 13, 27, 31]), (-1,)),
+    language_inputs = {"inputs_embeds": (torch.randn(1, 30, hidden), (-1, -1, hidden)),
+                       "row_ids": (row_ids, (-1, -1)), "position_ids": (position_ids, (-1, -1)),
+                       "slot_index": (torch.tensor([9, 13, 25, 29]), (-1,)),
                        "key_cache": (cache, (-1, -1, -1, -1)), "value_cache": (cache, (-1, -1, -1, -1))}
-    for kind, layout in paged.layouts(rows, 16, BLOCK_SIZE).items():
-        for name, value in layout.inputs(len(rows)).items():
+    for kind, layout in paged.layouts(rows, BLOCK_SIZE).items():
+        for name, value in layout.inputs(30).items():
             if kind == "window" and name == "token_type_ids":
                 continue
             language_inputs[f"{kind}_{name}"] = (torch.from_numpy(value), (-1,) * value.ndim)
     out = [
         Part("text_embeddings", TextEmbeddings(model.get_input_embeddings()),
-             {"input_ids": (torch.randint(0, 1000, (2, 16)), (-1, -1))}, ("inputs_embeds",)),
+             {"input_ids": (torch.randint(0, 1000, (1, 30)), (-1, -1))}, ("inputs_embeds",)),
         Part("language", LanguageModel(body.language_model, model.lm_head, text), language_inputs,
              ("logits", "last_hidden_state"), int4=True, extensions=tuple(paged_extensions(text))),
     ]

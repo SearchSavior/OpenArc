@@ -6,15 +6,17 @@ import pytest
 
 from src.engine.openvino.d1 import paged
 
-# rows of (length, state length, question_ids), padded to WIDTH: states shorter and longer than a block, ending on a
-# block boundary, a lone question, questions of one token
-WIDTH = 80
-ROWS = [
+# rows of (length, state length, question_ids), packed side by side: states shorter and longer than a block, ending
+# on a block boundary, a lone question, questions of one token
+SHAPES = [
     (30, 12, [-1] * 12 + [1] * 6 + [2] * 7 + [3] * 5),
     (80, 64, [-1] * 64 + [1] * 9 + [2] * 7),
     (41, 35, [-1] * 35 + [1] * 6),
     (70, 40, [-1] * 40 + [1] * 1 + [2] * 20 + [3] * 1 + [4] * 8),
 ]
+OFFSETS = np.cumsum([0] + [length for length, _, _ in SHAPES])
+TOKENS = int(OFFSETS[-1])
+ROWS = [(int(offset), *shape) for offset, shape in zip(OFFSETS, SHAPES)]  # (offset, length, state, question_ids)
 
 
 def set_mask(length: int, state: int, question_ids) -> np.ndarray:
@@ -35,23 +37,22 @@ def pairs(mask: np.ndarray, base: int) -> set:
 
 @pytest.mark.parametrize("block_size", [4, 16, 32])
 def test_set_layout_reads_what_set_attention_allows(block_size):
-    layout = paged.layouts(ROWS, WIDTH, block_size)["set"]
-    want = set().union(*(pairs(set_mask(*row), r * WIDTH) for r, row in enumerate(ROWS)))
-    assert paged.visible(layout) == want
-    real = {r * WIDTH + i for r, (length, _, _) in enumerate(ROWS) for i in range(length)}
-    assert set(layout.kept) == real  # every token's output read once, from a view that sees what it should
+    layout = paged.layouts(ROWS, block_size)["set"]
+    want = set().union(*(pairs(set_mask(*shape), offset) for offset, *shape in ROWS))
+    assert paged.visible(layout) == want  # nothing across rows
+    assert set(layout.kept) == set(range(TOKENS))  # every token's output read once, from a view that sees what it should
     assert all(layout.gather[at] == flat for flat, at in layout.kept.items())
 
 
 @pytest.mark.parametrize("window", [5, 32, 256])
 def test_window_layout_is_causal_within_the_window(window):
-    layout = paged.layouts(ROWS, WIDTH, 16)["window"]
-    want = set().union(*(pairs(window_mask(length, window), r * WIDTH) for r, (length, _, _) in enumerate(ROWS)))
+    layout = paged.layouts(ROWS, 16)["window"]
+    want = set().union(*(pairs(window_mask(length, window), offset) for offset, length, _, _ in ROWS))
     assert paged.visible(layout, window) == want
 
 
 def test_question_views_share_the_states_full_blocks():
-    layout = paged.layouts([ROWS[1]], WIDTH, 32)["set"]
+    layout = paged.layouts([ROWS[1]], 32)["set"]
     begins = layout.block_indices_begins
     state_blocks = layout.block_indices[begins[0]:begins[1]]
     for v in range(1, len(begins) - 1):  # each question view: the state's two full blocks, then its own
@@ -61,7 +62,7 @@ def test_question_views_share_the_states_full_blocks():
 
 
 def test_question_runs_split_the_questions_after_the_state():
-    assert paged.question_runs(ROWS[3][2], 40) == [(40, 41), (41, 61), (61, 62), (62, 70)]
+    assert paged.question_runs(SHAPES[3][2], 40) == [(40, 41), (41, 61), (61, 62), (62, 70)]
 
 
 # --------------------------------------------------------------------------- #
@@ -112,10 +113,10 @@ def test_cpu_paged_attention_matches_dense_attention_under_the_mask(tmp_path, ki
     compiled = attention_graph(tmp_path, SLIDING if kind == "window" else 0)
     block_size = compiled.input("value_cache").get_partial_shape()[2].get_length()
     rng = np.random.default_rng(0)
-    q = rng.standard_normal((len(ROWS) * WIDTH, HEADS, HEAD_DIM), dtype=np.float32)
-    k, v = (rng.standard_normal((len(ROWS) * WIDTH, KV_HEADS, HEAD_DIM), dtype=np.float32) for _ in range(2))
-    layout = paged.layouts(ROWS, WIDTH, block_size)[kind]
-    inputs = layout.inputs(len(ROWS))
+    q = rng.standard_normal((TOKENS, HEADS, HEAD_DIM), dtype=np.float32)
+    k, v = (rng.standard_normal((TOKENS, KV_HEADS, HEAD_DIM), dtype=np.float32) for _ in range(2))
+    layout = paged.layouts(ROWS, block_size)[kind]
+    inputs = layout.inputs(TOKENS)
     gather = inputs.pop("gather")
     feed = {name: inputs[name] for name in paged.CONTROL}
     if kind == "set":
@@ -123,8 +124,8 @@ def test_cpu_paged_attention_matches_dense_attention_under_the_mask(tmp_path, ki
     cache = np.zeros((layout.blocks, KV_HEADS, block_size, HEAD_DIM), np.float32)
     out = compiled({**feed, "q": q[gather].reshape(len(gather), -1), "k": k[gather].reshape(len(gather), -1),
                     "v": v[gather].reshape(len(gather), -1), "key_cache": cache, "value_cache": cache.copy()})[0]
-    out = out[inputs["scatter"]].reshape(len(ROWS), WIDTH, HEADS, HEAD_DIM)
-    for r, (length, state, question_ids) in enumerate(ROWS):
+    out = out[inputs["scatter"]].reshape(TOKENS, HEADS, HEAD_DIM)
+    for offset, length, state, question_ids in ROWS:
         mask = set_mask(length, state, question_ids) if kind == "set" else window_mask(length, SLIDING)
-        rows = slice(r * WIDTH, r * WIDTH + length)
-        np.testing.assert_allclose(out[r, :length], dense(q[rows], k[rows], v[rows], mask), atol=2e-5)
+        row = slice(offset, offset + length)
+        np.testing.assert_allclose(out[row], dense(q[row], k[row], v[row], mask), atol=2e-5)
