@@ -3,6 +3,7 @@
     python export.py --model thinkingmachines/Inkling-2-Mini --output Inkling-2-Mini-ov
     python export.py --model tiny-inkling2-mini --output tiny-inkling2-mini-ov --weight-format fp32
     python export.py --model tiny-inkling2-mini --output tiny-inkling2-mini-int4-ov --weight-format int4 --group-size 16
+    python export.py --model thinkingmachines/Inkling-2-Mini --output Inkling-2-Mini-nvfp4-ov --weight-format nvfp4
 
 Any other `main_export` option can be added here as needed; the model support itself lives in `optimum_inkling2`.
 """
@@ -20,12 +21,14 @@ from optimum.intel import OVConfig, OVWeightQuantizationConfig  # noqa: E402
 
 # Kept in their original precision when compressing weights: the modules transformers keeps in fp32 for Inkling 2
 # (`_keep_in_fp32_modules_strict`) that are matmuls in the IR: the MoE router and the loop message gates. The
-# message gates have rank `loop_gate_rank` (64), too narrow for int4 groups anyway.
+# message gates have rank `loop_gate_rank` (64), too narrow for int4 groups anyway. Also the short convolutions
+# (GroupConvolution in the IR, fp32 in transformers as well).
 IGNORED_SCOPE = {
     "patterns": [
         r".*\.mlp\.gate/.*MatMul.*",
         r".*message_gate\.(forget|message)_gate_proj/.*MatMul.*",
-    ]
+    ],
+    "types": ["GroupConvolution"],
 }
 
 
@@ -36,8 +39,15 @@ def main():
     ap.add_argument(
         "--weight-format",
         default="fp32",
-        choices=["fp32", "fp16", "int8", "int4"],
-        help="fp32 / fp16 keep the weights, int8 / int4 compress them with NNCF",
+        choices=["fp32", "fp16", "int8", "int4", "nvfp4"],
+        help="fp32 / fp16 keep the weights, int8 / int4 compress them with NNCF. nvfp4 (NVFP4 / MXFP8 checkpoints "
+        "only) keeps every expert in its checkpoint format, NVFP4 or MXFP8 (see nncf_inkling2.py)",
+    )
+    ap.add_argument(
+        "--other-weights",
+        default="int8",
+        choices=["int8", "none"],
+        help="with --weight-format nvfp4: compression of the weights other than the experts",
     )
     ap.add_argument(
         "--group-size",
@@ -64,6 +74,13 @@ def main():
             **group_kwargs,
         )
         ov_config = OVConfig(quantization_config=quantization_config)
+    elif args.weight_format == "nvfp4":
+        from nncf_inkling2 import expert_formats
+
+        if not expert_formats(args.model):  # fail before the export when the checkpoint has no NVFP4 / MXFP8 experts
+            sys.exit(f"{args.model}: no NVFP4 / MXFP8 experts in hf_quant_config.json")
+        # export with fp16 weights (no automatic int8 compression), the experts are re-encoded afterwards
+        ov_config = OVConfig(dtype="fp16")
     else:
         ov_config = OVConfig(dtype=args.weight_format)
 
@@ -86,6 +103,10 @@ def main():
             output=args.output,
             cache_dir=None,
         )
+    if args.weight_format == "nvfp4":
+        from nncf_inkling2 import compress_like_checkpoint
+
+        compress_like_checkpoint(args.output, args.model, other=args.other_weights)
     print(f"exported to {args.output}")
 
 
