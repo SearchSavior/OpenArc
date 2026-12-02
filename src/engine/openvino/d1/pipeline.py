@@ -42,6 +42,9 @@ PARTS = ("text_embeddings", "language", "vision_embeddings", "audio_encoder")
 # after a call whose largest pass held more tokens than these, glibc's free memory is trimmed and the plugin's
 # buffers are released (`D1Pipeline._release_memory`); smaller calls skip them: they would cost 10 to 30 ms
 TRIM_TOKENS, RELEASE_TOKENS = 512, 2048
+# the most tokens a pass packs: activations grow with it, throughput does not past a few thousand (d1-2B int8 on 4
+# cores: 256 states at 2.0 a second with 4096 or 16384, peaks of 5.3 and 8.3 GB); a longer row runs alone
+TOKEN_BUDGET = 4096
 # the most patches a vision encoder call reads: pictures and videos of one patch grid are encoded together up to it
 VISION_PATCHES = 32768
 
@@ -76,7 +79,7 @@ class D1Pipeline:
     """A d1 checkpoint exported for OpenVINO (`export.py`), compiled on `device`."""
 
     def __init__(self, model_dir: str | Path, device: str = "CPU", properties: dict | None = None,
-                 token_budget: int = 65536):
+                 token_budget: int = TOKEN_BUDGET):
         import openvino as ov
 
         self.dir = Path(model_dir)

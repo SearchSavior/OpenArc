@@ -175,7 +175,7 @@ Each request is rendered as d1 renders it: the media's placeholder tokens, the s
 - **Calls.** Each model has one worker. It takes a call and every call already waiting (up to 64), checks each on its own (a bad call fails alone) and answers the others together. Calls that arrive during a run wait for the next.
 - **Rows.** A request becomes one row per `set_size` questions, each holding the media, the state and its questions. A request with more questions than `set_size` reads its state once per row: d1's state reads its row's questions from the third layer on, so rows cannot share it without changing the answers.
 - **Media.** A run encodes its media first: pictures and videos of one patch grid go through the vision encoder together, up to 32768 patches a call; clips go one at a time.
-- **Passes.** Rows are packed side by side into one sequence, with no padding, up to 65536 tokens a pass; a request's rows share a pass unless they alone pass it. Each token carries its row and its place in it: the convolution layers stop at a row's start, the attention layouts below never cross rows, and positions restart at every row.
+- **Passes.** Rows are packed side by side into one sequence, with no padding, up to 4096 tokens a pass (past a few thousand, a larger pass only takes more memory); a request's rows share a pass unless they alone pass it, and a longer row runs alone. Each token carries its row and its place in it: the convolution layers stop at a row's start, the attention layouts below never cross rows, and positions restart at every row.
 
 ### Attention
 
