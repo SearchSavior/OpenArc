@@ -23,12 +23,23 @@ from optimum.intel import OVModelForVisualCausalLM  # noqa: E402
 from transformers import AutoModelForImageTextToText, AutoProcessor  # noqa: E402
 
 FAILURES = []
+# --lossy: compressed (int8 / int4) exports are compared by cosine similarity and top-1 agreement of the logits
+LOSSY = {"enabled": False, "min_cos": 0.99}
 
 
 def report(name, a, b, atol):
-    diff = (torch.as_tensor(a).float() - torch.as_tensor(b).float()).abs().max().item()
-    ok = diff <= atol
-    print(f"{'ok  ' if ok else 'FAIL'} {name:<40} max |diff| = {diff:.3e}")
+    a, b = torch.as_tensor(a).float(), torch.as_tensor(b).float()
+    diff = (a - b).abs().max().item()
+    if not LOSSY["enabled"]:
+        ok = diff <= atol
+        print(f"{'ok  ' if ok else 'FAIL'} {name:<40} max |diff| = {diff:.3e}")
+    else:
+        a2, b2 = a.reshape(-1, a.shape[-1]), b.reshape(-1, b.shape[-1])
+        cos = torch.nn.functional.cosine_similarity(a2, b2, dim=-1).min().item()
+        top1 = (a2.argmax(-1) == b2.argmax(-1)).float().mean().item()
+        rel = diff / b.abs().max().item()
+        ok = cos >= LOSSY["min_cos"]
+        print(f"{'ok  ' if ok else 'FAIL'} {name:<40} min cos {cos:.5f}  top-1 agree {top1:6.1%}  max rel diff {rel:.3e}")
     if not ok:
         FAILURES.append(name)
 
@@ -76,6 +87,11 @@ def check_prompt(name, pt_model, ov_model, inputs, decode_steps, atol):
         pt_gen = pt_model.generate(**inputs, max_new_tokens=8, do_sample=False)
     ov_gen = ov_model.generate(**inputs, max_new_tokens=8, do_sample=False)
     same = torch.equal(pt_gen, ov_gen)
+    if LOSSY["enabled"]:
+        new_pt, new_ov = pt_gen[0, input_ids.shape[1] :], ov_gen[0, input_ids.shape[1] :]
+        prefix = int((new_pt == new_ov).long().cumprod(0).sum())
+        print(f"info {name + ': greedy generate':<40} first {prefix}/{len(new_pt)} tokens identical")
+        return
     print(f"{'ok  ' if same else 'FAIL'} {name + ': greedy generate':<40} {ov_gen[0, input_ids.shape[1]:].tolist()}")
     if not same:
         print(f"     transformers: {pt_gen[0, input_ids.shape[1]:].tolist()}")
@@ -89,7 +105,19 @@ def main():
     ap.add_argument("--decode-steps", type=int, default=4)
     ap.add_argument("--atol", type=float, default=1e-4)
     ap.add_argument("--inference-precision", default="f32", help="CPU INFERENCE_PRECISION_HINT")
+    ap.add_argument(
+        "--lossy",
+        type=float,
+        nargs="?",
+        const=0.99,
+        default=None,
+        metavar="MIN_COS",
+        help="compressed export: pass if the logits cosine similarity is >= MIN_COS (default 0.99); greedy "
+        "generation is reported, not checked",
+    )
     args = ap.parse_args()
+    if args.lossy is not None:
+        LOSSY.update(enabled=True, min_cos=args.lossy)
 
     pt_model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.float32).eval()
     processor = AutoProcessor.from_pretrained(args.model)

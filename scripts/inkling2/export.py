@@ -47,20 +47,10 @@ def main():
     )
     args = ap.parse_args()
 
-    # The released checkpoints (thinkingmachines/Inkling-2-Mini, unsloth/Inkling-2-Mini) are NVFP4 / MXFP8 ModelOpt
-    # checkpoints. transformers has no `modelopt` quantizer: it warns and loads the packed tensors as plain weights,
-    # which would export a broken model. They must be dequantized to a bf16 checkpoint first.
-    from transformers import AutoConfig
-
-    quant = getattr(AutoConfig.from_pretrained(args.model), "quantization_config", None) or {}
-    quant_method = quant.get("quant_method") if isinstance(quant, dict) else getattr(quant, "quant_method", None)
-    if quant_method == "modelopt":
-        sys.exit(
-            f"{args.model} is a ModelOpt {quant.get('quant_algo', '')} checkpoint, which transformers cannot load "
-            "on CPU (no `modelopt` quantizer, the packed weights would be loaded as is). Dequantize it to a bf16 "
-            "checkpoint first and export that."
-        )
-
+    # The released checkpoints (thinkingmachines/Inkling-2-Mini) store the MoE experts in NVFP4 (layers 0-19) and
+    # MXFP8 (layers 20-23). transformers dequantizes them while loading (`Inkling2LoopDequantizeExperts` in its
+    # conversion mapping; the "Unknown quantization type modelopt" warning only means no quantized kernels are used),
+    # so the export sees a regular bf16 model, and int8 / int4 re-compress its weights with NNCF.
     quantization_config = None
     if args.weight_format in ("int8", "int4"):
         bits = int(args.weight_format[3:])

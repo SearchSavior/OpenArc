@@ -354,6 +354,19 @@ def inkling2_loop_language_model_forward(
 # --------------------------------------------------------------------------------------------------------------------
 
 
+def drop_dequantized_quantization_config(model) -> None:
+    """
+    The released checkpoints carry `quantization_config = {"quant_method": "modelopt", ...}`. transformers has no
+    `modelopt` quantizer: it dequantizes the NVFP4 / MXFP8 experts while loading (`Inkling2LoopDequantizeExperts`) and
+    leaves the config as a raw dict, which the OpenVINO PyTorch frontend then fails on (`.quant_method`). The loaded
+    weights are plain floats, so the stale entry is removed (it is also kept out of the exported config.json).
+    """
+    for config in (model.config, getattr(model.config, "text_config", None)):
+        quantization_config = getattr(config, "quantization_config", None)
+        if isinstance(quantization_config, dict) and quantization_config.get("quant_method") == "modelopt":
+            del config.quantization_config
+
+
 class Inkling2LoopDummyPastKeyValuesGenerator(DummyInputGenerator):
     """`cache_params` of the language model: 4 conv states per cache slot, then key / value pairs."""
 
@@ -388,6 +401,7 @@ class Inkling2LoopLanguageModelPatcher(OVDecoderModelPatcher):
 
     def __init__(self, config, model, model_kwargs: Optional[Dict[str, Any]] = None):
         super().__init__(config, model, model_kwargs)
+        drop_dequantized_quantization_config(model)
         inner = model.model
         text_model = inner.language_model if hasattr(inner, "language_model") else inner
 
@@ -655,6 +669,7 @@ class Inkling2LoopOpenVINOConfig(BaseVLMOpenVINOConfig):
     def get_model_for_behavior(self, model, behavior: Union[str, VLMConfigBehavior]):
         if isinstance(behavior, str) and not isinstance(behavior, VLMConfigBehavior):
             behavior = VLMConfigBehavior(behavior)
+        drop_dequantized_quantization_config(model)
         if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
             text_embedding = model.get_input_embeddings()
             text_embedding.config = model.config.text_config
