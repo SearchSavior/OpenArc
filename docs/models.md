@@ -97,6 +97,12 @@ If you need help converting a particular model join Discord and we can help you!
 | --- |
 | [Qwen3-Reranker-0.6B-fp16-ov](https://huggingface.co/OpenVINO/Qwen3-Reranker-0.6B-fp16-ov) |
 
+=== "Image to SVG"
+
+| **Models** |
+| --- |
+| [baidu/Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG): export it with OpenArc, see [Unlimited-SVG](unlimited_svg.md) |
+
 === "Diffusion"
 
 | **Models** |

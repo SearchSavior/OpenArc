@@ -7,7 +7,7 @@ There are a few different blocks in a models config that accept different parame
 
 ### load_config
 - engine: ovgenai, openvino, optimum
-- model_type: llm, vlm, whisper, kokoro, emb, rerank, qwen3_tts_*, diffusion
+- model_type: llm, vlm, whisper, kokoro, emb, rerank, qwen3_tts_*, diffusion, unlimited_svg
 - device: device for this model
 - tool_call_parser: gemma4, qwen35, hermes
 
@@ -55,7 +55,7 @@ OpenArc does not validate these, and OpenVINO upstream does not provide a way to
 
 ### sampler_config 
 
-Request defaults for sampling, applied to `llm` and `vlm` models only. Anything set here can be overridden per request.
+Request defaults for sampling, applied to `llm`, `vlm` and `unlimited_svg` models only. Anything set here can be overridden per request.
 
 | Field | Default | Description |
 |---|---|---|
@@ -147,6 +147,21 @@ openarc add \
   --max-chunk-sec 30.0 \
   --search-expand-sec 5.0 \
   --min-window-ms 100.0
+```
+
+### Unlimited-SVG
+
+Image to editable SVG over `/v1/chat/completions`, from an IR folder written by OpenArc's own export. See [Unlimited-SVG](unlimited_svg.md) for the export command and request format.
+
+```
+openarc add \
+  --model-name unlimited-svg \
+  --model-path /mnt/models/Unlimited-SVG-int8 \
+  --engine openvino \
+  --model-type unlimited_svg \
+  --device CPU \
+  --temperature 0 \
+  --max-tokens 30000
 ```
 
 ### Whisper

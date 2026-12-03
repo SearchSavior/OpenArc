@@ -53,6 +53,7 @@ nav = [
   { "Performance" = "performance.md" },
   { "API Usage" = "api_usage.md" },
   { "Tool Use" = "tool_use.md" },
+  { "Unlimited-SVG" = "unlimited_svg.md" },
 ]
 
 # With the "extra_css" option you can add your own CSS styling to customize

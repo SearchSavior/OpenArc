@@ -17,7 +17,7 @@
 
 **OpenArc** is an inference engine for Intel devices. 
 
-Serve LLMs, VLMs, Whisper, Kokoro-TTS, Qwen-TTS, Qwen-ASR, Embedding and Reranker models over OpenAI compatible endpoints, powered by OpenVINO on your device. Local, private, open source AI. OpenArc enables you to host speech to text, text to speech and an LLM on the same server, at the same time. 
+Serve LLMs, VLMs, Unlimited-SVG (image to SVG), Whisper, Kokoro-TTS, Qwen-TTS, Qwen-ASR, Embedding and Reranker models over OpenAI compatible endpoints, powered by OpenVINO on your device. Local, private, open source AI. OpenArc enables you to host speech to text, text to speech and an LLM on the same server, at the same time. 
 
 OpenArc is a community-driven effort to make acceleration from OpenVINO easier to access, deploy and leverage for our usecases.
 
@@ -48,7 +48,7 @@ Thanks to everyone on Discord for their continued support!
   - OpenAI compatible endpoints
       - `/v1/models`
       - `/v1/completions`: `llm` only
-      - `/v1/chat/completions`
+      - `/v1/chat/completions`: `llm`, `vlm`, `unlimited_svg`
       - `/v1/audio/transcriptions`: `whisper`, `qwen3_asr`
       - `/v1/audio/speech`: `kokoro` only       
       - `/v1/embeddings`: `qwen3-embedding` #33 by @mwrothbe
