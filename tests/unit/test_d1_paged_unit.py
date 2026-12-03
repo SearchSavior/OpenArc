@@ -102,6 +102,9 @@ def attention_graph(tmp_path, sliding_window: int):
     core = ov.Core()
     model = paged.read_model(core, tmp_path / "attention.xml", KV_HEADS, HEAD_DIM)
     assert sum(op.get_type_name() == "PagedAttentionExtension" for op in model.get_ops()) == 1
+    # the stand-in is cut from the inputs it shared: tools that walk consumers (NNCF) see only the real op
+    assert {i.get_node().get_type_name() for p in model.get_parameters() for i in p.output(0).get_target_inputs()
+            } == {"PagedAttentionExtension"}
     return core.compile_model(model, DEVICE, PROPERTIES)
 
 

@@ -193,7 +193,9 @@ def use_paged_attention(model: ov.Model, kv_heads: int, head_dim: int) -> int:
     """Each `D1PagedAttention` of `model` replaced by PagedAttentionExtension, in place; returns how many."""
     from openvino._pyopenvino.op import _PagedAttentionExtension
 
-    count = 0
+    import openvino.opset13 as ops
+
+    count, detached = 0, None
     for node in model.get_ordered_ops():
         if node.get_type_name() != "D1PagedAttention":
             continue
@@ -203,6 +205,10 @@ def use_paged_attention(model: ov.Model, kv_heads: int, head_dim: int) -> int:
             op.get_rt_info()[name] = value
         op.set_friendly_name(node.get_friendly_name())
         node.output(0).replace(op.output(0))
+        # Python keeps the stand-in alive: cut it from its inputs, or tools that walk consumers (NNCF) still see it
+        detached = detached or ops.constant(np.zeros(0, np.int32)).output(0)
+        for port in node.inputs():
+            port.replace_source_output(detached)
         count += 1
     return count
 
