@@ -235,3 +235,24 @@ openarc add \
   --width 512 \
   --seed 42
 ```
+
+### d1 (System One)
+
+Liquid AI's d1 decision models (d1-2B, d1-Omni-2B) answer typed questions in one forward pass through `/v1/systemone`. Export a checkpoint first (see [Decision Models](system_one.md#export)), then add it with the `openvino` engine and model type `d1`. The `system_one_config` block holds the model's call defaults, which a request's own options override.
+
+```
+openarc add \
+  --model-name d1-2B \
+  --model-path /mnt/models/d1-2B-int8 \
+  --engine openvino \
+  --model-type d1 \
+  --device CPU \
+  --score-readout median \
+  --set-size 16
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `--score-readout` | `median` | A score's answer: the `median` level, the expected level (`mean`), or the likeliest (`argmax`). |
+| `--abstain-below` | off | A choice with an "I don't know" option picks it when the best other option holds less than this share. |
+| `--set-size` | the model's (16) | Questions read together after a state in one pass. Larger is faster and costs some accuracy on text. |

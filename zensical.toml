@@ -52,6 +52,7 @@ nav = [
   { "Configuration" = "configure.md" },
   { "Performance" = "performance.md" },
   { "API Usage" = "api_usage.md" },
+  { "Decision Models" = "system_one.md" },
   { "Tool Use" = "tool_use.md" },
 ]
 

@@ -346,6 +346,7 @@ MODEL_CLASS_REGISTRY = {
     (EngineType.OV_OPTIMUM, ModelType.EMB): "src.engine.optimum.optimum_emb.Optimum_EMB",
     (EngineType.OV_OPTIMUM, ModelType.RERANK): "src.engine.optimum.optimum_rr.Optimum_RR",
     (EngineType.OV_GENAI, ModelType.DIFFUSION): "src.engine.ov_genai.diffusion.OVGenAI_Diffusion",
+    (EngineType.OPENVINO, ModelType.D1): "src.engine.openvino.d1.d1.OVD1",
 }
 
 async def create_model_instance(load_config: ModelLoadConfig) -> Any:

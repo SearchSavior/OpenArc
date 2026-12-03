@@ -20,6 +20,7 @@ from ..modules.config_options import (
     resolve_config_values,
 )
 from ..utils import validate_model_path, resolve_tool_call_parser
+from src.server.schemas.registration import ModelType
 
 
 class ContextWindowType(click.ParamType):
@@ -70,13 +71,9 @@ class ContextWindowType(click.ParamType):
     required=True,
     help='Engine used to load the model (ovgenai, openvino, optimum)')
 @click.option('--model-type', '--mt',
-    type=click.Choice([
-        'llm', 'vlm', 'whisper', 'qwen3_asr', 'kokoro',
-        'qwen3_tts_custom_voice', 'qwen3_tts_voice_design', 'qwen3_tts_voice_clone',
-        'emb', 'rerank', 'diffusion',
-    ]),
+    type=click.Choice([member.value for member in ModelType]),
     required=True,
-    help='Model type (llm, vlm, whisper, qwen3_asr, kokoro, qwen3_tts_custom_voice, qwen3_tts_voice_design, qwen3_tts_voice_clone, emb, rerank, diffusion)')
+    help=f"Model type ({', '.join(member.value for member in ModelType)})")
 @click.option('--device', '--d',
     required=True,
     help='Device(s) to load the model on.')

@@ -87,6 +87,7 @@ _GROUP_ORDER: List[str] = [
     "kokoro_config",
     "qwen3_asr_config",
     "diffusion_config",
+    "system_one_config",
     SCHEDULER_DEST,
 ]
 
