@@ -29,7 +29,7 @@ uv run --with "transformers==4.46.3" --with addict --with easydict --with einops
 | `int4` | int4 asymmetric, group 64 (`--group-size`, `--ratio`, `--sym`) | int8 |
 | `fp16` | fp16 | fp16 |
 
-The MoE routers stay at full precision in every format, so quantization does not change which experts run.
+The MoE routers stay at full precision in every format, so quantization does not change which experts run. `int4` is smaller and faster, and on the images tested its SVGs were as good as `int8`'s. See [Performance](#performance).
 
 The output folder holds three IRs and the files the runtime reads:
 
@@ -107,13 +107,16 @@ Streaming and cancellation work as for VLMs: closing a streaming request stops i
 
 ## Performance
 
-Measured on a 4-core Xeon (AMX, OpenVINO's default bf16 inference precision) with the int8 export, at 2048 x 2048:
+Measured on a 4-core Xeon with AMX, where OpenVINO computes in bf16 by default, at 2048 x 2048:
 
-| Stage | Time |
-|---|---|
-| Vision encoder | 12 to 13 s per image |
-| Prefill (1060 tokens) | about 2 s |
-| Decode | about 23 tokens/s |
-| Memory while serving | about 9 GB peak |
+| `--weight-format` | Size | Vision encoder | Prefill (1060 tokens) | Decode | Peak memory serving |
+|---|---|---|---|---|---|
+| `int8` | 3.2 GB | 12 to 13 s | about 2 s | about 23 tokens/s | 12.7 GB |
+| `int4` | 2.1 GB | 12 to 15 s | about 2.5 s | about 28 tokens/s | 11.2 GB |
+| `fp16` | 6.3 GB | 12 to 13 s | about 2 s | about 22 tokens/s | more than 16 GB |
 
-The decoder's experts run as OpenVINO's fused MoE (GatherMatmul): only the 6 routed experts per token are computed. On the same three test images, the int8 export's SVGs score as close to the input as those of the reference PyTorch implementation in bf16.
+Peak memory is the process's resident memory while it encodes an image, memory-mapped weights included. The vision encoder's activations account for about 3.5 GB of it.
+
+The decoder's experts run as OpenVINO's fused MoE (GatherMatmul), so only the 6 routed experts are computed for each token.
+
+On three test images (an icon, a bar chart and a diagram), the SVGs from every format render as close to the input as those of the reference PyTorch implementation in bf16. Greedy outputs are not token-identical to the reference: rounding in bf16 alone changes some coordinates.
