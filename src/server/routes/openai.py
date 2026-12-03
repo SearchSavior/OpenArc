@@ -371,7 +371,12 @@ async def openai_chat_completions(
                     "total_token", prompt_tokens + completion_tokens
                 )
 
-                finish_reason = "tool_calls" if tool_call_sent else "stop"
+                if tool_call_sent:
+                    finish_reason = "tool_calls"
+                elif (metrics_data or {}).get("finish_reason") == "length":
+                    finish_reason = "length"  # engines that report it (Unlimited-SVG)
+                else:
+                    finish_reason = "stop"
 
                 final_payload = {
                     "id": request_id,
@@ -411,7 +416,8 @@ async def openai_chat_completions(
             else:
                 reasoning_text, content_text, tool_calls = None, text, None
             message = {"role": "assistant"}
-            finish_reason = "stop"
+            # engines that report a token-budget stop (Unlimited-SVG) say "length"
+            finish_reason = "length" if metrics.get("finish_reason") == "length" else "stop"
 
             if reasoning_text:
                 message["reasoning_content"] = reasoning_text

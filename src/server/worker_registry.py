@@ -16,6 +16,7 @@ from src.engine.audio import AudioDecodeError
 from src.engine.openvino.kokoro import OV_Kokoro
 from src.engine.openvino.qwen3_asr.qwen3_asr import OVQwen3ASR
 from src.engine.openvino.qwen3_tts.qwen3_tts import OVQwen3TTS
+from src.engine.openvino.unlimited_svg.unlimited_svg import OVUnlimitedSVG, UnlimitedSVGRequestError
 from src.engine.optimum.optimum_emb import Optimum_EMB
 from src.engine.optimum.optimum_rr import Optimum_RR
 from src.engine.ov_genai.diffusion import GenerationCancelled, OVGenAI_Diffusion
@@ -129,6 +130,7 @@ class InferWorker:
     Methods:
     - infer_llm: Process text-to-text generation requests
     - infer_vlm: Process image-to-text generation requests
+    - infer_unlimited_svg: Process image-to-SVG generation requests
     - infer_whisper: Process audio transcription requests
     - infer_kokoro: Process speech generation requests
     - infer_emb: Process embedding requests
@@ -199,6 +201,45 @@ class InferWorker:
                 await packet.stream_queue.put(None)
         except Exception as e:
             logger.error("VLM inference failed!", exc_info=True)
+            _mark_inference_error(packet, e)
+            if packet.gen_config.stream:
+                await _signal_stream_error(packet, e)
+
+        return packet
+
+    @staticmethod
+    async def infer_unlimited_svg(packet: WorkerPacket, svg_model: OVUnlimitedSVG) -> WorkerPacket:
+        """Generate SVG text from an image for a single packet using OVUnlimitedSVG.
+
+        A request the model cannot answer (no image, an undecodable one, ...) fails alone: the model stays loaded.
+        """
+        metrics = None
+        final_text = ""
+
+        try:
+            async for item in svg_model.generate_type(packet.gen_config):
+                if isinstance(item, dict):
+                    metrics = item
+                elif packet.gen_config.stream:
+                    final_text += item
+                    if packet.stream_queue is not None:
+                        await packet.stream_queue.put(item)
+                else:
+                    final_text = item
+
+            packet.response = final_text
+            packet.metrics = metrics
+            if packet.gen_config.stream and packet.stream_queue is not None:
+                if metrics is not None:
+                    await packet.stream_queue.put({"metrics": metrics})
+                await packet.stream_queue.put(None)
+        except UnlimitedSVGRequestError as e:
+            logger.warning(f"Unlimited-SVG request rejected: {e}")
+            packet.request_error = e
+            if packet.gen_config.stream:
+                await _signal_stream_error(packet, e)
+        except Exception as e:
+            logger.error("Unlimited-SVG inference failed!", exc_info=True)
             _mark_inference_error(packet, e)
             if packet.gen_config.stream:
                 await _signal_stream_error(packet, e)
@@ -491,6 +532,27 @@ class QueueWorker:
             model_queue.task_done()
 
     @staticmethod
+    async def queue_worker_unlimited_svg(model_name: str, model_queue: asyncio.Queue, svg_model: OVUnlimitedSVG, registry: ModelRegistry):
+        """Unlimited-SVG inference worker that processes packets from queue"""
+        logger.info(f"[Unlimited-SVG Worker: {model_name}] Started, waiting for packets...")
+        while True:
+            packet = await model_queue.get()
+            if packet is None:
+                logger.info(f"[Unlimited-SVG Worker: {model_name}] Shutdown signal received.")
+                break
+
+            completed_packet = await InferWorker.infer_unlimited_svg(packet, svg_model)
+
+            if completed_packet.metrics:
+                logger.info(f"[Unlimited-SVG Worker: {model_name}] Metrics: {completed_packet.metrics}")
+
+            if _commit_completed_packet(packet, completed_packet, model_name, registry):
+                model_queue.task_done()
+                break
+
+            model_queue.task_done()
+
+    @staticmethod
     async def queue_worker_whisper(model_name: str, model_queue: asyncio.Queue, whisper_model: OVGenAI_Whisper, registry: ModelRegistry):
         """Whisper model inference worker that processes packets from queue"""
         logger.info(f"[Whisper Worker: {model_name}] Started, waiting for packets...")
@@ -654,6 +716,9 @@ class WorkerRegistry:
         self._model_queues_vlm: Dict[str, asyncio.Queue] = {}
         self._model_tasks_vlm: Dict[str, asyncio.Task] = {}
 
+        self._model_queues_unlimited_svg: Dict[str, asyncio.Queue] = {}
+        self._model_tasks_unlimited_svg: Dict[str, asyncio.Task] = {}
+
         self._model_queues_whisper: Dict[str, asyncio.Queue] = {}
         self._model_tasks_whisper: Dict[str, asyncio.Task] = {}
 
@@ -713,6 +778,15 @@ class WorkerRegistry:
                     self._model_queues_vlm[record.model_name] = q
                     task = asyncio.create_task(QueueWorker.queue_worker_vlm(record.model_name, q, instance, self._model_registry))
                     self._model_tasks_vlm[record.model_name] = task
+
+            elif mt == ModelType.UNLIMITED_SVG and isinstance(instance, OVUnlimitedSVG):
+                if record.model_name not in self._model_queues_unlimited_svg:
+                    q: asyncio.Queue = asyncio.Queue()
+                    self._model_queues_unlimited_svg[record.model_name] = q
+                    task = asyncio.create_task(
+                        QueueWorker.queue_worker_unlimited_svg(record.model_name, q, instance, self._model_registry)
+                    )
+                    self._model_tasks_unlimited_svg[record.model_name] = task
 
             elif mt == ModelType.WHISPER and isinstance(instance, OVGenAI_Whisper):
                 if record.model_name not in self._model_queues_whisper:
@@ -791,6 +865,14 @@ class WorkerRegistry:
             if t is not None and not t.done():
                 t.cancel()
 
+            # Try Unlimited-SVG dicts
+            q = self._model_queues_unlimited_svg.pop(record.model_name, None)
+            t = self._model_tasks_unlimited_svg.pop(record.model_name, None)
+            if q is not None:
+                await q.put(None)
+            if t is not None and not t.done():
+                t.cancel()
+
             # Try whisper dicts
             q = self._model_queues_whisper.pop(record.model_name, None)
             t = self._model_tasks_whisper.pop(record.model_name, None)
@@ -852,6 +934,9 @@ class WorkerRegistry:
         if q is not None:
             return q
         q = self._model_queues_vlm.get(model_name)
+        if q is not None:
+            return q
+        q = self._model_queues_unlimited_svg.get(model_name)
         if q is not None:
             return q
         raise ValueError(f"Model '{model_name}' is not loaded or no worker is available")

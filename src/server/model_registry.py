@@ -346,6 +346,7 @@ MODEL_CLASS_REGISTRY = {
     (EngineType.OV_OPTIMUM, ModelType.EMB): "src.engine.optimum.optimum_emb.Optimum_EMB",
     (EngineType.OV_OPTIMUM, ModelType.RERANK): "src.engine.optimum.optimum_rr.Optimum_RR",
     (EngineType.OV_GENAI, ModelType.DIFFUSION): "src.engine.ov_genai.diffusion.OVGenAI_Diffusion",
+    (EngineType.OPENVINO, ModelType.UNLIMITED_SVG): "src.engine.openvino.unlimited_svg.unlimited_svg.OVUnlimitedSVG",
 }
 
 async def create_model_instance(load_config: ModelLoadConfig) -> Any:

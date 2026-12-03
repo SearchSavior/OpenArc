@@ -32,7 +32,7 @@ from src.server.schemas.modeling.contract_qwen3tts import (
 # Block name -> (contract, model_type it applies to). A None model_type means
 # the block is valid for any member of that family (see SHARED_TTS_BLOCK).
 BLOCK_CONTRACTS: Dict[str, tuple[Type[BaseModel], Optional[str]]] = {
-    "sampler_config": (OVGenAI_GenConfig, None),  # llm/vlm only, see SAMPLER_MODEL_TYPES
+    "sampler_config": (OVGenAI_GenConfig, None),  # llm/vlm/unlimited_svg only, see SAMPLER_MODEL_TYPES
     "kokoro_config": (OV_KokoroGenConfig, "kokoro"),
     "qwen3_asr_config": (OV_Qwen3ASRGenConfig, "qwen3_asr"),
     "qwen3_tts_config": (OV_Qwen3TTSGenConfig, None),  # shared by all qwen3_tts_* modes
@@ -42,9 +42,9 @@ BLOCK_CONTRACTS: Dict[str, tuple[Type[BaseModel], Optional[str]]] = {
     "diffusion_config": (OVGenAI_DiffusionGenConfig, "diffusion"),
 }
 
-# sampler_config applies only to llm/vlm.
+# sampler_config applies only to the chat models.
 SAMPLER_BLOCK = "sampler_config"
-SAMPLER_MODEL_TYPES = {"llm", "vlm"}
+SAMPLER_MODEL_TYPES = {"llm", "vlm", "unlimited_svg"}
 
 # One block shared by every qwen3_tts_* mode.
 SHARED_TTS_BLOCK = "qwen3_tts_config"

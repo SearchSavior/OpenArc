@@ -35,7 +35,8 @@ class ModelType(str, Enum):
     - qwen3_tts_voice_clone: Qwen3-TTS cloning a reference audio
     - emb: Text-to-vector models
     - rerank: Reranker models
-    - diffusion: Text-to-image diffusion models"""
+    - diffusion: Text-to-image diffusion models
+    - unlimited_svg: Image-to-SVG (baidu/Unlimited-SVG) models"""
 
     LLM = "llm"
     VLM = "vlm"
@@ -48,6 +49,7 @@ class ModelType(str, Enum):
     EMB = "emb"
     RERANK = "rerank"
     DIFFUSION = "diffusion"
+    UNLIMITED_SVG = "unlimited_svg"
 
 
 class EngineType(str, Enum):
