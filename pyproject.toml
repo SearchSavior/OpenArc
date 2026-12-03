@@ -10,7 +10,6 @@ readme = "README.md"
 requires-python = ">=3.12"
 
 dependencies = [
-    "click>=8.2.1",
     "ddgs>=9.6.1",
     "fastapi>=0.116.1",
     "huggingface-hub[cli]>=0.33.4",
@@ -28,7 +27,6 @@ dependencies = [
     "pydantic>=2.11.7",
     "pynput>=1.8.1",
     "pyyaml>=6.0.2",
-    "rich-click>=1.8.9",
     "smolagents>=1.22.0",
     "sounddevice>=0.5.2",
     "soundfile>=0.13.1",
@@ -51,9 +49,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["src", "src.*"]
-
-[project.scripts]
-openarc = "src.cli:cli"
 
 [tool.uv]
 package = true

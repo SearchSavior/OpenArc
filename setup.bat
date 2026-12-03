@@ -37,6 +37,23 @@ if %errorlevel% neq 0 (
 
 :skip_gpu_metrics
 
+echo building the openarc CLI (Go)...
+where go >nul 2>nul
+if %errorlevel% neq 0 (
+    echo Error: Go is not installed. Install Go 1.21 or newer from https://go.dev/dl/ and re-run this script.
+    pause
+    exit /b 1
+)
+pushd cli
+go build -o ..\.venv\Scripts\openarc.exe .\cmd\openarc
+set "build_status=%errorlevel%"
+popd
+if not "%build_status%"=="0" (
+    echo Error: building the openarc CLI failed.
+    pause
+    exit /b 1
+)
+
 set /p set_key="set OPENARC_API_KEY? (y/N): "
 if /I not "%set_key%"=="y" goto :skip_key
 set /p api_key="key (default: openarc-api-key): "

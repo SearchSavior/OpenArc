@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from src.cli.modules.server_config import ServerConfig
+from src.server.config import ServerConfig
 
 
 def _config(tmp_path: Path) -> ServerConfig:

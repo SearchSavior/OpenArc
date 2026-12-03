@@ -31,6 +31,19 @@ RUN BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" && \
 
 
 # ============================================================================
+# Build the openarc CLI (Go). A static binary, copied into both targets.
+# ============================================================================
+FROM golang:1.26-alpine AS cli-build
+WORKDIR /src/cli
+
+COPY cli/go.mod cli/go.sum ./
+RUN go mod download
+
+COPY cli/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/openarc ./cmd/openarc
+
+
+# ============================================================================
 # Build Common image including common dependencies
 # ============================================================================
 FROM ubuntu:24.04 AS common-base
@@ -95,7 +108,7 @@ RUN uv sync --no-install-project && \
     uv pip install --pre -U openvino-genai openvino-tokenizers \
       --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
 
-# Add venv to PATH so openarc command works
+# Add venv to PATH so the server's python is found
 ENV PATH="/app/.venv/bin:$PATH"
 
 # ============================================================================
@@ -108,6 +121,10 @@ COPY --exclude=.git/ . /app
 
 # Install OpenARC
 RUN uv pip install --no-deps -e .
+
+# The openarc CLI. OPENARC_HOME points it at this checkout from any directory.
+COPY --from=cli-build /out/openarc /usr/local/bin/openarc
+ENV OPENARC_HOME=/app
 
 # ============================================================================
 # Precompile Python bytecode for OpenARC to speed up server start

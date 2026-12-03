@@ -34,14 +34,22 @@ Visit [OpenVINO System Requirments](https://docs.openvino.ai/2025/about-openvino
         uv pip install --pre -U openvino-genai --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
         ```
 
-    4. Optionally, set an API key to authenticate clients connecting to the server:
+    4. Build the `openarc` command line tool. It is written in Go, so install [Go](https://go.dev/dl/) 1.21 or newer first (Go downloads the exact toolchain the CLI needs on first build):
+
+        ```
+        cd cli && go build -o ../.venv/bin/openarc ./cmd/openarc && cd ..
+        ```
+
+        Building into `.venv/bin` puts `openarc` on your PATH whenever the environment is active. `setup.sh` does this for you.
+
+    5. Optionally, set an API key to authenticate clients connecting to the server:
         ```
         export OPENARC_API_KEY=api-key
         ```
 
         Pass `--use-api-key` to `openarc serve start` to enforce authentication. See [serve](commands.md#serve) for details.
 
-    5. To get started, run:
+    6. To get started, run:
 
         ```
         openarc --help
@@ -72,14 +80,24 @@ Visit [OpenVINO System Requirments](https://docs.openvino.ai/2025/about-openvino
         uv pip install --pre -U openvino-genai --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
         ```
 
-    4. **Optionally, set an API key to authenticate clients connecting to the server:**
+    4. **Build the `openarc` command line tool.** It is written in Go, so install [Go](https://go.dev/dl/) 1.21 or newer first (Go downloads the exact toolchain the CLI needs on first build):
+
+        ```
+        cd cli
+        go build -o ..\.venv\Scripts\openarc.exe .\cmd\openarc
+        cd ..
+        ```
+
+        Building into `.venv\Scripts` puts `openarc` on your PATH whenever the environment is active. `setup.bat` does this for you.
+
+    5. **Optionally, set an API key to authenticate clients connecting to the server:**
         ```
         setx OPENARC_API_KEY openarc-api-key
         ```
 
         Pass `--use-api-key` to `openarc serve start` to enforce authentication. See [serve](commands.md#serve) for details.
 
-    5. To get started, run:
+    6. To get started, run:
 
         ```
         openarc --help

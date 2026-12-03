@@ -17,7 +17,7 @@ from src.server.deps import _registry, _workers, verify_api_key
 from src.server.downloader import get_default_models_dir, global_downloader
 from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_GenConfig
 from src.server.schemas.registration import ModelLoadConfig, ModelUnloadConfig
-from src.server.schemas.requests_internal import OpenArcBenchRequest
+from src.server.schemas.requests_internal import InspectIRRequest, OpenArcBenchRequest
 from src.server.schemas.requests_management import (
     DownloaderActionRequest,
     DownloaderRequest,
@@ -404,6 +404,33 @@ async def resume_download(request: DownloaderActionRequest):
     )
 
 
+async def _synthesize_bench_input(request: OpenArcBenchRequest) -> Dict[str, Any]:
+    """Build input_ids (llm) or a calibrated prompt (vlm) of the requested size
+    with the loaded model's tokenizer."""
+    from src.server.schemas.registration import ModelType
+    from src.server.utils import bench_inputs
+
+    record = _registry.get_record(request.model)
+    if record is None:
+        raise ValueError(f"Model '{request.model}' is not loaded")
+    model_type = ModelType(record.model_type)
+    if model_type not in (ModelType.LLM, ModelType.VLM):
+        raise ValueError(
+            f"input_tokens benchmarking supports llm and vlm models, "
+            f"not '{model_type.value}'"
+        )
+
+    if model_type == ModelType.VLM:
+        prompt = await asyncio.to_thread(
+            bench_inputs.calibrated_prompt, record.model_path, request.input_tokens, depth=request.depth
+        )
+        return {"prompt": prompt}
+    input_ids = await asyncio.to_thread(
+        bench_inputs.random_input_ids, record.model_path, request.input_tokens, depth=request.depth
+    )
+    return {"input_ids": input_ids}
+
+
 @router.post("/bench", dependencies=[Depends(verify_api_key)])
 async def benchmark(request: OpenArcBenchRequest):
     try:
@@ -415,7 +442,9 @@ async def benchmark(request: OpenArcBenchRequest):
             "repetition_penalty": request.repetition_penalty,
             "stream": False,
         }
-        if request.input_ids is not None and len(request.input_ids) > 0:
+        if request.input_tokens is not None:
+            config_kwargs.update(await _synthesize_bench_input(request))
+        elif request.input_ids is not None and len(request.input_ids) > 0:
             config_kwargs["input_ids"] = request.input_ids
         else:
             config_kwargs["prompt"] = request.prompt
@@ -434,3 +463,41 @@ async def benchmark(request: OpenArcBenchRequest):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Benchmark failed: {str(exc)}")
+
+
+@router.get("/devices", dependencies=[Depends(verify_api_key)])
+async def get_devices():
+    """Available OpenVINO devices with their FULL_DEVICE_NAME."""
+    from src.server.utils.devices import list_devices
+
+    try:
+        return {"devices": await asyncio.to_thread(list_devices)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Device query failed: {exc}")
+
+
+@router.get("/devices/properties", dependencies=[Depends(verify_api_key)])
+async def get_device_properties(device: Optional[str] = None):
+    """Every supported OpenVINO property, for one device or all of them."""
+    from src.server.utils.devices import all_device_properties, device_properties
+
+    try:
+        if device:
+            props = await asyncio.to_thread(device_properties, device)
+            return {"devices": {device: props}}
+        return {"devices": await asyncio.to_thread(all_device_properties)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Device query failed: {exc}")
+
+
+@router.post("/inspect-ir", dependencies=[Depends(verify_api_key)])
+async def inspect_openvino_ir(request: InspectIRRequest):
+    """Op types and counts for each non-tokenizer IR under a path."""
+    from src.server.utils.inspect_ir import InspectIRError, inspect_ir
+
+    try:
+        return await asyncio.to_thread(inspect_ir, Path(request.path), request.search_targets)
+    except InspectIRError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"IR inspection failed: {exc}")

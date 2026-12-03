@@ -40,3 +40,6 @@ output/*
 !output/output_goes_here.txt
 
 .idea/
+# Go CLI built in place
+/cli/openarc
+/cli/openarc.exe

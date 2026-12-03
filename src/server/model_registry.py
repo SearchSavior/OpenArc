@@ -298,6 +298,13 @@ class ModelRegistry:
                 "openai_model_names": [record.model_name for record in self._models.values()],
             }
 
+    def get_record(self, model_name: str) -> Optional[ModelRecord]:
+        """The record registered under a public model name, or None."""
+        for record in self._models.values():
+            if record.model_name == model_name:
+                return record
+        return None
+
     def get_context_window_warning(self, model_name: str) -> Optional[str]:
         """The over-sized-context warning stashed on a model's record, or None.
 

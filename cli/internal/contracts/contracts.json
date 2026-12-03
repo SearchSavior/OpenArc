@@ -1,0 +1,721 @@
+{
+  "_generated_by": "cli/internal/contracts/gen_contracts.py - do not edit by hand",
+  "model_types": [
+    "llm",
+    "vlm",
+    "whisper",
+    "qwen3_asr",
+    "kokoro",
+    "qwen3_tts_custom_voice",
+    "qwen3_tts_voice_design",
+    "qwen3_tts_voice_clone",
+    "emb",
+    "rerank",
+    "diffusion"
+  ],
+  "engines": [
+    "optimum",
+    "ovgenai",
+    "openvino"
+  ],
+  "tool_call_parsers": [
+    "hermes",
+    "qwen35",
+    "gemma4",
+    "museglimmer"
+  ],
+  "block_names": [
+    "sampler_config",
+    "kokoro_config",
+    "qwen3_asr_config",
+    "qwen3_tts_config",
+    "qwen3_tts_custom_voice_config",
+    "qwen3_tts_voice_design_config",
+    "qwen3_tts_voice_clone_config",
+    "diffusion_config"
+  ],
+  "fields": [
+    {
+      "name": "max_tokens",
+      "kind": "int",
+      "help": "Maximum number of tokens to generate. OpenAI API compatible. OpenVINO GenAI pipeline take GenerationConfig.max_new_tokens so we have to map it to max_tokens."
+    },
+    {
+      "name": "temperature",
+      "kind": "float",
+      "help": "Sampling temperature; higher values increase randomness."
+    },
+    {
+      "name": "top_k",
+      "kind": "int",
+      "help": "Top-k sampling cutoff."
+    },
+    {
+      "name": "top_p",
+      "kind": "float",
+      "help": "Nucleus sampling probability cutoff."
+    },
+    {
+      "name": "repetition_penalty",
+      "kind": "float",
+      "help": "Penalty for repeating sequences of tokens."
+    },
+    {
+      "name": "stream",
+      "kind": "bool",
+      "help": "Stream output in chunks of tokens."
+    },
+    {
+      "name": "stream_chunk_tokens",
+      "kind": "int",
+      "help": "Stream chunk size in tokens. Must be greater than 0. If set > 1, stream output in chunks of this many tokens using ChunkStreamer."
+    },
+    {
+      "name": "seed",
+      "kind": "int",
+      "help": "Fix the RNG seed used for generation. Setting this will cause the model to return the same text for the same prompt."
+    },
+    {
+      "name": "frequency_penalty",
+      "kind": "float",
+      "help": "Penalty for repeated tokens."
+    },
+    {
+      "name": "presence_penalty",
+      "kind": "float",
+      "help": "Flat penalty for tokens which appeared at least once."
+    },
+    {
+      "name": "chat_template_kwargs",
+      "kind": "json",
+      "help": "Additional arguments to apply to the chat template."
+    },
+    {
+      "name": "response_format",
+      "kind": "json",
+      "help": "OpenAI response_format. 'json_schema' or 'json_object' clamps generation to that grammar (OpenVINO GenAI StructuredOutputConfig / xgrammar); 'text'/None leaves it unconstrained."
+    },
+    {
+      "name": "language",
+      "kind": "str",
+      "help": "[all] Force output language. None = auto-detect."
+    },
+    {
+      "name": "max_new_tokens",
+      "kind": "int",
+      "help": "Maximum codec frames to generate."
+    },
+    {
+      "name": "do_sample",
+      "kind": "bool",
+      "help": "Sample from logits. False = greedy."
+    },
+    {
+      "name": "non_streaming_mode",
+      "kind": "bool",
+      "help": "True = all text tokens in prefill; False = drip-fed during decode."
+    },
+    {
+      "name": "subtalker_do_sample",
+      "kind": "bool",
+      "help": "Sample sub-codebook logits."
+    },
+    {
+      "name": "subtalker_top_k",
+      "kind": "int",
+      "help": "Top-k for code predictor."
+    },
+    {
+      "name": "subtalker_top_p",
+      "kind": "float",
+      "help": "Nucleus filter for code predictor."
+    },
+    {
+      "name": "subtalker_temperature",
+      "kind": "float",
+      "help": "Temperature for code predictor."
+    },
+    {
+      "name": "stream_chunk_frames",
+      "kind": "int",
+      "help": "Codec frames per streaming chunk. Audio codebooks are autoregressive — each set depends on the previous — so coherent chunks require enough frames for stable prosody."
+    },
+    {
+      "name": "stream_left_context",
+      "kind": "int",
+      "help": "Left context frames for chunk boundary continuity (matches upstream Qwen3-TTS left_context_size=25)."
+    },
+    {
+      "name": "speaker",
+      "kind": "str",
+      "help": "[custom_voice] Predefined speaker name."
+    },
+    {
+      "name": "instruct",
+      "kind": "str",
+      "help": "[custom_voice] Optional style instruction."
+    },
+    {
+      "name": "voice_description",
+      "kind": "str",
+      "help": "[voice_design] Free-form voice description."
+    },
+    {
+      "name": "ref_text",
+      "kind": "str",
+      "help": "[voice_clone] Transcript of reference audio (enables ICL)."
+    },
+    {
+      "name": "x_vector_only",
+      "kind": "bool",
+      "help": "[voice_clone] Use x-vector embedding only; skip ICL even if ref_text is set."
+    },
+    {
+      "name": "voice",
+      "kind": "enum",
+      "choices": [
+        "af_heart",
+        "af_alloy",
+        "af_aoede",
+        "af_bella",
+        "af_jessica",
+        "af_kore",
+        "af_nicole",
+        "af_nova",
+        "af_river",
+        "af_sarah",
+        "af_sky",
+        "am_adam",
+        "am_echo",
+        "am_eric",
+        "am_fenrir",
+        "am_liam",
+        "am_michael",
+        "am_onyx",
+        "am_puck",
+        "am_santa",
+        "bf_alice",
+        "bf_emma",
+        "bf_isabella",
+        "bf_lily",
+        "bm_daniel",
+        "bm_fable",
+        "bm_george",
+        "bm_lewis",
+        "jf_alpha",
+        "jf_gongitsune",
+        "jf_nezumi",
+        "jf_tebukuro",
+        "jm_kumo",
+        "zf_xiaobei",
+        "zf_xiaoni",
+        "zf_xiaoxiao",
+        "zf_xiaoyi",
+        "zm_yunjian",
+        "zm_yunxi",
+        "zm_yunxia",
+        "zm_yunyang",
+        "ef_dora",
+        "em_alex",
+        "em_santa",
+        "ff_siwis",
+        "hf_alpha",
+        "hf_beta",
+        "hm_omega",
+        "hm_psi",
+        "if_sara",
+        "im_nicola",
+        "pf_dora",
+        "pm_alex",
+        "pm_santa"
+      ],
+      "help": "Voice token from available Kokoro voices"
+    },
+    {
+      "name": "voice_blend",
+      "kind": "str",
+      "help": "Optional weighted blend of voicepacks, e.g. 'af_heart:0.7,af_nicole:0.3'. Overrides `voice`."
+    },
+    {
+      "name": "lang_code",
+      "kind": "enum",
+      "choices": [
+        "a",
+        "b",
+        "j",
+        "z",
+        "e",
+        "f",
+        "h",
+        "i",
+        "p"
+      ],
+      "help": "Language code for the voice"
+    },
+    {
+      "name": "speed",
+      "kind": "float",
+      "help": "Speech speed multiplier"
+    },
+    {
+      "name": "character_count_chunk",
+      "kind": "int",
+      "help": "Max characters per chunk"
+    },
+    {
+      "name": "max_chunk_sec",
+      "kind": "float",
+      "help": "Chunk size upper bound in seconds"
+    },
+    {
+      "name": "search_expand_sec",
+      "kind": "float",
+      "help": "Boundary search expansion in seconds"
+    },
+    {
+      "name": "min_window_ms",
+      "kind": "float",
+      "help": "Energy window in milliseconds"
+    },
+    {
+      "name": "negative_prompt",
+      "kind": "str",
+      "help": "Negative prompt to discourage certain features."
+    },
+    {
+      "name": "guidance_scale",
+      "kind": "float",
+      "help": "Classifier-free guidance scale. Higher values follow the prompt more closely. Unset leaves the model's own default: ~7.5 for Stable Diffusion/SDXL, ~3.5-4.5 for SD3 and Flux."
+    },
+    {
+      "name": "height",
+      "kind": "int",
+      "help": "Output image height in pixels. Must be divisible by 8. Unset leaves the model's native resolution: 512 for Stable Diffusion, 768-1024 for SDXL, 1024 for SD3 and Flux."
+    },
+    {
+      "name": "width",
+      "kind": "int",
+      "help": "Output image width in pixels. Must be divisible by 8. Unset leaves the model's native resolution; see height."
+    },
+    {
+      "name": "num_inference_steps",
+      "kind": "int",
+      "help": "Number of denoising steps. More steps = higher quality but slower. Unset leaves the pipeline's own default, 50 for Stable Diffusion/SDXL/SD3/Flux and ~4 for LCM; the /v1/images/generations metrics report the count that actually ran."
+    },
+    {
+      "name": "num_images_per_prompt",
+      "kind": "int",
+      "help": "Number of images to generate per prompt. Defaults to 1 when unset."
+    },
+    {
+      "name": "strength",
+      "kind": "float",
+      "help": "How far to move away from an initial image during image-to-image generation, 0.0 (barely changes the input) to 1.0 (fully renoise, i.e. plain text-to-image). Only consumed by an Image2ImagePipeline; rejected by the text-to-image route."
+    },
+    {
+      "name": "max_sequence_length",
+      "kind": "int",
+      "help": "Maximum sequence length for the text encoder. Defaults to model-specific value."
+    },
+    {
+      "name": "max_num_batched_tokens",
+      "kind": "int",
+      "help": "Maximum number of tokens to batch (in contrast to max_batch_size which combines independent sequences, we consider total amount of tokens in a batch)."
+    },
+    {
+      "name": "num_kv_blocks",
+      "kind": "int",
+      "help": "Total number of KV blocks available to scheduler logic."
+    },
+    {
+      "name": "cache_size",
+      "kind": "int",
+      "help": "Total size of cache in GB."
+    },
+    {
+      "name": "num_linear_attention_blocks",
+      "kind": "int",
+      "help": "Total number of linear attention blocks available to scheduler logic. Only applicable for models with linear attention cache inputs."
+    },
+    {
+      "name": "cache_interval_multiplier",
+      "kind": "int",
+      "help": "Optional multiplier used to derive the linear-attention checkpoint interval for prefix caching. The internal interval is KV cache block size * cache_interval_multiplier. When unset, the default value 8 is used for hybrid models with prefix caching. Explicit values are supported only for models with linear attention cache inputs. 0 is valid only when prefix caching is disabled."
+    },
+    {
+      "name": "dynamic_split_fuse",
+      "kind": "bool",
+      "help": "Whether to split prompt / generate to different scheduling phases."
+    },
+    {
+      "name": "max_num_seqs",
+      "kind": "int",
+      "help": "Max number of scheduled sequences (you can think of it as \"max batch size\")."
+    },
+    {
+      "name": "enable_prefix_caching",
+      "kind": "bool",
+      "help": "Enable caching of KV-blocks. When turned on all previously calculated KV-caches are kept in memory for future usages. KV-caches can be overridden if KV-cache limit is reached, but blocks are not released. This results in more RAM usage, maximum RAM usage is determined by cache_size or num_kv_blocks parameters. When turned off only KV-cache required for batch calculation is kept in memory and when a sequence has finished generation its cache is released."
+    },
+    {
+      "name": "use_cache_eviction",
+      "kind": "bool",
+      "help": "Whether to use cache eviction during generation."
+    },
+    {
+      "name": "use_sparse_attention",
+      "kind": "bool",
+      "help": "Whether to use sparse attention during prefill."
+    }
+  ],
+  "groups": [
+    {
+      "dest": "sampler_config",
+      "label": "sampler_config   ·   llm, vlm",
+      "fields": [
+        "max_tokens",
+        "temperature",
+        "top_k",
+        "top_p",
+        "repetition_penalty",
+        "stream",
+        "stream_chunk_tokens",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty",
+        "chat_template_kwargs",
+        "response_format"
+      ]
+    },
+    {
+      "dest": "qwen3_tts_config",
+      "label": "qwen3_tts_config   ·   qwen3_tts_*",
+      "fields": [
+        "language",
+        "max_new_tokens",
+        "do_sample",
+        "top_k",
+        "top_p",
+        "temperature",
+        "repetition_penalty",
+        "non_streaming_mode",
+        "subtalker_do_sample",
+        "subtalker_top_k",
+        "subtalker_top_p",
+        "subtalker_temperature",
+        "stream",
+        "stream_chunk_frames",
+        "stream_left_context"
+      ]
+    },
+    {
+      "dest": "qwen3_tts_custom_voice_config",
+      "label": "qwen3_tts_custom_voice_config   ·   qwen3_tts_custom_voice",
+      "fields": [
+        "speaker",
+        "instruct"
+      ]
+    },
+    {
+      "dest": "qwen3_tts_voice_design_config",
+      "label": "qwen3_tts_voice_design_config   ·   qwen3_tts_voice_design",
+      "fields": [
+        "voice_description"
+      ]
+    },
+    {
+      "dest": "qwen3_tts_voice_clone_config",
+      "label": "qwen3_tts_voice_clone_config   ·   qwen3_tts_voice_clone",
+      "fields": [
+        "ref_text",
+        "x_vector_only",
+        "instruct"
+      ]
+    },
+    {
+      "dest": "kokoro_config",
+      "label": "kokoro_config   ·   kokoro",
+      "fields": [
+        "voice",
+        "voice_blend",
+        "lang_code",
+        "speed",
+        "character_count_chunk",
+        "response_format",
+        "stream"
+      ]
+    },
+    {
+      "dest": "qwen3_asr_config",
+      "label": "qwen3_asr_config   ·   qwen3_asr",
+      "fields": [
+        "language",
+        "max_tokens",
+        "max_chunk_sec",
+        "search_expand_sec",
+        "min_window_ms"
+      ]
+    },
+    {
+      "dest": "diffusion_config",
+      "label": "diffusion_config   ·   diffusion",
+      "fields": [
+        "negative_prompt",
+        "guidance_scale",
+        "height",
+        "width",
+        "num_inference_steps",
+        "num_images_per_prompt",
+        "seed",
+        "strength",
+        "max_sequence_length"
+      ]
+    },
+    {
+      "dest": "scheduler_config",
+      "label": "scheduler_config   ·   all model types",
+      "fields": [
+        "max_num_batched_tokens",
+        "num_kv_blocks",
+        "cache_size",
+        "num_linear_attention_blocks",
+        "cache_interval_multiplier",
+        "dynamic_split_fuse",
+        "max_num_seqs",
+        "enable_prefix_caching",
+        "use_cache_eviction",
+        "use_sparse_attention"
+      ]
+    }
+  ],
+  "routing": {
+    "llm": {
+      "max_tokens": "sampler_config",
+      "temperature": "sampler_config",
+      "top_k": "sampler_config",
+      "top_p": "sampler_config",
+      "repetition_penalty": "sampler_config",
+      "stream": "sampler_config",
+      "stream_chunk_tokens": "sampler_config",
+      "seed": "sampler_config",
+      "frequency_penalty": "sampler_config",
+      "presence_penalty": "sampler_config",
+      "chat_template_kwargs": "sampler_config",
+      "response_format": "sampler_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "vlm": {
+      "max_tokens": "sampler_config",
+      "temperature": "sampler_config",
+      "top_k": "sampler_config",
+      "top_p": "sampler_config",
+      "repetition_penalty": "sampler_config",
+      "stream": "sampler_config",
+      "stream_chunk_tokens": "sampler_config",
+      "seed": "sampler_config",
+      "frequency_penalty": "sampler_config",
+      "presence_penalty": "sampler_config",
+      "chat_template_kwargs": "sampler_config",
+      "response_format": "sampler_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "whisper": {
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "qwen3_asr": {
+      "language": "qwen3_asr_config",
+      "max_tokens": "qwen3_asr_config",
+      "max_chunk_sec": "qwen3_asr_config",
+      "search_expand_sec": "qwen3_asr_config",
+      "min_window_ms": "qwen3_asr_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "kokoro": {
+      "voice": "kokoro_config",
+      "voice_blend": "kokoro_config",
+      "lang_code": "kokoro_config",
+      "speed": "kokoro_config",
+      "character_count_chunk": "kokoro_config",
+      "response_format": "kokoro_config",
+      "stream": "kokoro_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "qwen3_tts_custom_voice": {
+      "language": "qwen3_tts_config",
+      "max_new_tokens": "qwen3_tts_config",
+      "do_sample": "qwen3_tts_config",
+      "top_k": "qwen3_tts_config",
+      "top_p": "qwen3_tts_config",
+      "temperature": "qwen3_tts_config",
+      "repetition_penalty": "qwen3_tts_config",
+      "non_streaming_mode": "qwen3_tts_config",
+      "subtalker_do_sample": "qwen3_tts_config",
+      "subtalker_top_k": "qwen3_tts_config",
+      "subtalker_top_p": "qwen3_tts_config",
+      "subtalker_temperature": "qwen3_tts_config",
+      "stream": "qwen3_tts_config",
+      "stream_chunk_frames": "qwen3_tts_config",
+      "stream_left_context": "qwen3_tts_config",
+      "speaker": "qwen3_tts_custom_voice_config",
+      "instruct": "qwen3_tts_custom_voice_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "qwen3_tts_voice_design": {
+      "language": "qwen3_tts_config",
+      "max_new_tokens": "qwen3_tts_config",
+      "do_sample": "qwen3_tts_config",
+      "top_k": "qwen3_tts_config",
+      "top_p": "qwen3_tts_config",
+      "temperature": "qwen3_tts_config",
+      "repetition_penalty": "qwen3_tts_config",
+      "non_streaming_mode": "qwen3_tts_config",
+      "subtalker_do_sample": "qwen3_tts_config",
+      "subtalker_top_k": "qwen3_tts_config",
+      "subtalker_top_p": "qwen3_tts_config",
+      "subtalker_temperature": "qwen3_tts_config",
+      "stream": "qwen3_tts_config",
+      "stream_chunk_frames": "qwen3_tts_config",
+      "stream_left_context": "qwen3_tts_config",
+      "voice_description": "qwen3_tts_voice_design_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "qwen3_tts_voice_clone": {
+      "language": "qwen3_tts_config",
+      "max_new_tokens": "qwen3_tts_config",
+      "do_sample": "qwen3_tts_config",
+      "top_k": "qwen3_tts_config",
+      "top_p": "qwen3_tts_config",
+      "temperature": "qwen3_tts_config",
+      "repetition_penalty": "qwen3_tts_config",
+      "non_streaming_mode": "qwen3_tts_config",
+      "subtalker_do_sample": "qwen3_tts_config",
+      "subtalker_top_k": "qwen3_tts_config",
+      "subtalker_top_p": "qwen3_tts_config",
+      "subtalker_temperature": "qwen3_tts_config",
+      "stream": "qwen3_tts_config",
+      "stream_chunk_frames": "qwen3_tts_config",
+      "stream_left_context": "qwen3_tts_config",
+      "ref_text": "qwen3_tts_voice_clone_config",
+      "x_vector_only": "qwen3_tts_voice_clone_config",
+      "instruct": "qwen3_tts_voice_clone_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "emb": {
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "rerank": {
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    },
+    "diffusion": {
+      "negative_prompt": "diffusion_config",
+      "guidance_scale": "diffusion_config",
+      "height": "diffusion_config",
+      "width": "diffusion_config",
+      "num_inference_steps": "diffusion_config",
+      "num_images_per_prompt": "diffusion_config",
+      "seed": "diffusion_config",
+      "strength": "diffusion_config",
+      "max_sequence_length": "diffusion_config",
+      "max_num_batched_tokens": "scheduler_config",
+      "num_kv_blocks": "scheduler_config",
+      "cache_size": "scheduler_config",
+      "num_linear_attention_blocks": "scheduler_config",
+      "cache_interval_multiplier": "scheduler_config",
+      "dynamic_split_fuse": "scheduler_config",
+      "max_num_seqs": "scheduler_config",
+      "enable_prefix_caching": "scheduler_config",
+      "use_cache_eviction": "scheduler_config",
+      "use_sparse_attention": "scheduler_config"
+    }
+  }
+}

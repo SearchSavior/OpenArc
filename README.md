@@ -94,9 +94,9 @@ OpenArc stands on the shoulders of many other projects:
 
 [FastAPI](https://github.com/fastapi/fastapi)
 
-[click](https://github.com/pallets/click)
+[Cobra](https://github.com/spf13/cobra)
 
-[rich-click](https://github.com/ewels/rich-click)
+[Lip Gloss](https://github.com/charmbracelet/lipgloss)
 
 ```
 @article{zhou2024survey,

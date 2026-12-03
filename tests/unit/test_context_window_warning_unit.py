@@ -3,10 +3,11 @@
 The same over-sized-pin check (src.server.utils.context.check_context_window_
 exceeded) surfaces in three places; each is exercised here:
 
-- the ``openarc add --context-window`` value must parse ``auto`` / an int
-  (ContextWindowType) and be written to config.yaml;
-- ``openarc serve`` pre-flights each startup model (``_startup_context_window_
-  warning``) using the real ServerConfig -> ModelLoadConfig path;
+- ``openarc add --context-window`` must parse ``auto`` / an int (covered by
+  the Go CLI's own tests under cli/);
+- the server launcher that ``openarc serve start`` execs pre-flights each
+  startup model (``startup_context_window_warning``) using the real
+  ServerConfig -> ModelLoadConfig path;
 - ``openarc load`` relays it back from ``POST /openarc/load`` to the CLI.
 """
 
@@ -17,9 +18,8 @@ from pathlib import Path
 import pytest  # type: ignore[import]
 import yaml
 
-from src.cli.groups.add import ContextWindowType
-from src.cli.groups.serve import _startup_context_window_warning
-from src.cli.modules.server_config import ServerConfig
+from src.server.config import ServerConfig
+from src.server.launch import startup_context_window_warning
 import src.server.routes.openarc as openarc_module
 from src.server.schemas.registration import (
     EngineType,
@@ -36,23 +36,6 @@ def _make_model_dir(parent: Path, name: str, max_position_embeddings: int) -> st
         encoding="utf-8",
     )
     return str(d)
-
-
-# --- the --context-window ValueParser (openarc add) ----------------------
-
-def test_context_window_type_parses_auto() -> None:
-    assert ContextWindowType().convert("auto", None, None) == "auto"
-    assert ContextWindowType().convert("AUTO", None, None) == "auto"
-
-
-def test_context_window_type_parses_int() -> None:
-    assert ContextWindowType().convert("32768", None, None) == 32768
-
-
-def test_context_window_type_rejects_non_positive_and_garbage() -> None:
-    for bad in ("0", "-5", "abc"):
-        with pytest.raises(Exception):
-            ContextWindowType().convert(bad, None, None)
 
 
 # --- openarc serve pre-flight, through the real ServerConfig -------------
@@ -94,13 +77,13 @@ def test_serve_preflight_warns_for_overlarge_pin(tmp_path: Path) -> None:
     config_path = _write_config(tmp_path, models)
     server_config = ServerConfig(config_file=config_path)
 
-    warning = _startup_context_window_warning(server_config, "over")
+    warning = startup_context_window_warning(server_config, "over")
     assert warning is not None
     assert "131072" in warning and "32768" in warning
 
     # "auto" and an unset value never warn.
-    assert _startup_context_window_warning(server_config, "auto") is None
-    assert _startup_context_window_warning(server_config, "unset") is None
+    assert startup_context_window_warning(server_config, "auto") is None
+    assert startup_context_window_warning(server_config, "unset") is None
 
 
 # --- openarc load relays the warning back to the CLI ---------------------

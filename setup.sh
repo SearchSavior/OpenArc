@@ -26,6 +26,13 @@ else
     uv pip install ./gpu-metrics || echo "Warning: gpu-metrics build failed. Intel GPU telemetry will be unavailable."
 fi
 
+echo "building the openarc CLI (Go)..."
+if ! command -v go &> /dev/null; then
+    echo "Error: Go is not installed. Install Go 1.21 or newer from https://go.dev/dl/ and re-run this script."
+    exit 1
+fi
+(cd cli && go build -o ../.venv/bin/openarc ./cmd/openarc)
+
 read -p "set OPENARC_API_KEY? (y/N): " set_key
 if [[ "$set_key" =~ ^[Yy]$ ]]; then
     read -p "key (default: openarc-api-key): " api_key

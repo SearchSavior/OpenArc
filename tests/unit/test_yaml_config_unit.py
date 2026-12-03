@@ -5,7 +5,7 @@ import pytest  # type: ignore[import]
 import yaml
 from pydantic import ValidationError
 
-from src.cli.modules.server_config import ServerConfig
+from src.server.config import ServerConfig
 from src.server.schemas.registration import ModelLoadConfig
 
 
@@ -42,20 +42,6 @@ def test_load_rejects_non_mapping_top_level(tmp_path: Path) -> None:
     assert cfg.load_config() == {}
 
 
-def test_save_then_load_round_trips(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
-    payload = {"models": {"a": {"load_config": {"model_type": "llm", "device": "CPU"}}}}
-    cfg.save_config(payload)
-    assert cfg.load_config() == payload
-
-
-def test_save_is_noop_when_unchanged(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
-    payload = {"models": {"a": {"load_config": {"device": "CPU"}}}}
-    cfg.save_config(payload)
-    first_mtime = cfg.config_file.stat().st_mtime_ns
-    cfg.save_config(payload)
-    assert cfg.config_file.stat().st_mtime_ns == first_mtime
 
 
 # ---- env interpolation ----
@@ -201,21 +187,3 @@ def test_sampler_config_rejected_for_non_llm(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="sampler_config is only valid"):
         cfg.get_model_load_config("a")
-
-
-def test_save_model_config_writes_nested_shape(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
-    cfg.save_model_config("a", {"model_type": "llm", "device": "CPU"})
-    assert yaml.safe_load(cfg.config_file.read_text())["models"]["a"] == {
-        "load_config": {"model_type": "llm", "device": "CPU"}
-    }
-
-
-def test_save_model_entry_preserves_sibling_blocks(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
-    cfg.save_model_entry(
-        "a",
-        {"load_config": {"model_type": "llm"}, "sampler_config": {"temperature": 0.7}},
-    )
-    entry = yaml.safe_load(cfg.config_file.read_text())["models"]["a"]
-    assert entry["sampler_config"] == {"temperature": 0.7}

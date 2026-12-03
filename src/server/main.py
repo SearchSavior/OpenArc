@@ -53,7 +53,7 @@ async def lifespan(app: FastAPI):
     # config file's startup_models key.
     models = os.getenv("OPENARC_STARTUP_MODELS", "").strip()
     if not models:
-        from src.cli.modules.server_config import ServerConfig
+        from src.server.config import ServerConfig
 
         configured = ServerConfig().load_config().get("startup_models") or ""
         models = configured.strip() if isinstance(configured, str) else ""
@@ -61,7 +61,7 @@ async def lifespan(app: FastAPI):
     if models:
         from pathlib import Path
 
-        from src.cli.modules.server_config import ServerConfig
+        from src.server.config import ServerConfig
 
         # All config parsing, env interpolation and relative-path resolution
         # happens inside ServerConfig so startup and the CLI share one loader.
