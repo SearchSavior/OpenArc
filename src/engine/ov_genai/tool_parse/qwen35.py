@@ -3,9 +3,12 @@
 Tool-call block boundaries are detected by TOKEN ID, not text matching:
   - a block opens only in a delta whose delta_tokens contains TOOL_OPEN_ID
   - a block closes only in a delta whose delta_tokens contains TOOL_CLOSE_ID
-  - the boundary tags are single special=False tokens in the Qwen3.5 vocab, so
-    their text always arrives in the same delta as their ID (even with
-    skip_special_tokens=True, which only strips true specials like <|im_end|>)
+  - the boundary tags are single tokens in the shared Qwen3.5/Qwen4 vocab.
+    Qwen3.5 marks them special=False, so plain decode keeps their text; Qwen4
+    marks them (and <think>/</think>) special=True, so decode drops it. Every
+    qwen35 decode path therefore goes through decode_keeping_tags(), which
+    re-inserts the protocol tag text by token ID and still strips true
+    specials like <|im_end|>
   - the tag text is only used to slice the captured payload, never to decide
     that a boundary exists
 
@@ -36,11 +39,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from openvino_genai import IncrementalParser, StreamerBase, StreamingStatus
 
+from src.server.utils.chat import is_thinking_enabled
+
 logger = logging.getLogger(__name__)
 
-# Qwen3.5 XML format. Boundary tags are single special=False tokens; the inner
-# tags (<function=, <parameter=...) are multi-token ordinary text and are
-# matched at the text level inside a block.
+# Qwen3.5/Qwen4 XML format. Boundary tags are single tokens (special=False in
+# Qwen3.5, special=True in Qwen4); the inner tags (<function=, <parameter=...)
+# are multi-token ordinary text and are matched at the text level inside a block.
 TOOL_OPEN = "<tool_call>"
 TOOL_CLOSE = "</tool_call>"
 FUNC_OPEN = "<function="
@@ -55,6 +60,44 @@ THINK_CLOSE = "</think>"
 TOOL_OPEN_ID = 248058
 TOOL_CLOSE_ID = 248059
 BOUNDARY_IDS = (TOOL_OPEN_ID, TOOL_CLOSE_ID)
+
+# Tags whose text the parsers need to see. Qwen4 tokenizers mark them
+# special=True, so a plain decode() (skip_special_tokens=True) drops them.
+PROTOCOL_TAGS = (TOOL_OPEN, TOOL_CLOSE, THINK_OPEN, THINK_CLOSE)
+
+
+def protocol_tag_ids(tokenizer) -> Dict[int, str]:
+    """Map token ID -> tag text for each protocol tag that is a single token."""
+    tag_ids: Dict[int, str] = {}
+    for tag in PROTOCOL_TAGS:
+        ids = tokenizer.encode(tag).input_ids.data.tolist()[0]
+        if len(ids) == 1:
+            tag_ids[int(ids[0])] = tag
+    return tag_ids
+
+
+def decode_keeping_tags(tokenizer, token_ids, tag_ids: Dict[int, str]) -> str:
+    """decode() that keeps protocol tag text but still strips true specials.
+
+    Runs of ordinary tokens are decoded normally; protocol tag tokens are
+    replaced by their text. A special token is an atomic byte boundary, so
+    decoding the runs separately cannot split a UTF-8 sequence. For Qwen3.5
+    (tags special=False) the result equals a plain decode().
+    """
+    parts: List[str] = []
+    run: List[int] = []
+    for tid in token_ids:
+        tag = tag_ids.get(int(tid))
+        if tag is None:
+            run.append(int(tid))
+            continue
+        if run:
+            parts.append(tokenizer.decode(run))
+            run = []
+        parts.append(tag)
+    if run:
+        parts.append(tokenizer.decode(run))
+    return "".join(parts)
 
 # Parser states
 OUTSIDE = "outside"        # no open block: text is content (or ramble after a call)
@@ -549,22 +592,20 @@ class Qwen35ToolCallStreamer(StreamerBase):
 
     def __init__(self, tokenizer, gen_config):
         super().__init__()
-        # enable_thinking=True -> the chat template injects the opening think
-        # tag into the prompt, so the stream starts inside a think block.
-        # With enable_thinking=False the keep-splitter is disabled entirely.
-        thinking = True
-        if getattr(gen_config, "chat_template_kwargs", None):
-            thinking = bool(gen_config.chat_template_kwargs.get("enable_thinking", True))
+        # Thinking on -> the chat template injects the opening think tag into
+        # the prompt, so the stream starts inside a think block. With
+        # enable_thinking=False (or Qwen4 reasoning_effort="off") the template
+        # pre-closes the block and the keep-splitter is disabled entirely.
+        thinking = is_thinking_enabled(getattr(gen_config, "chat_template_kwargs", None))
         self._reasoning = ReasoningSplitter(enabled=thinking)
         self.tool_parser = QwenXMLToolParser()
         self.tool_parser.on_fragment = self._collect_fragment
         self._fragments: List[Dict[str, Any]] = []
         self.tokenizer = tokenizer
-        self._wrapper_ids: Dict[int, str] = {}
-        for tag, tag_id in ((TOOL_OPEN, TOOL_OPEN_ID), (TOOL_CLOSE, TOOL_CLOSE_ID)):
-            ids = tokenizer.encode(tag).input_ids.data.tolist()[0]
-            if len(ids) == 1:
-                self._wrapper_ids[ids[0]] = tag
+        # Protocol tag tokens are intercepted by ID: the tool boundaries drive
+        # the parser, and </think> must reach the ReasoningSplitter even when
+        # decode() would drop it (Qwen4 marks these tags special=True).
+        self._wrapper_ids: Dict[int, str] = protocol_tag_ids(tokenizer)
         self.tokens_cache: List[int] = []
         self.last_print_len = 0
         self.text_queue: "asyncio.Queue" = asyncio.Queue()

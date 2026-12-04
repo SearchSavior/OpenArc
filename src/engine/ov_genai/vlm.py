@@ -28,7 +28,8 @@ from src.server.utils.chat import flatten_message_content, flatten_messages
 from src.server.utils.resolve_vlm_type import resolve_vlm_vision_token
 from src.server.model_registry import ModelRegistry
 from src.server.schemas.registration import ModelLoadConfig
-from src.engine.ov_genai.streamers import ensure_tool_call_parser, select_streamer
+from src.engine.ov_genai.streamers import TokenCollector, ensure_tool_call_parser, select_streamer
+from src.engine.ov_genai.tool_parse import qwen35 as qwen35_tool_parse
 from src.engine.ov_genai.tool_parse.gemma4 import Gemma4ToolCallStreamer
 from src.engine.ov_genai.tool_parse.museglimmer import MuseGlimmerToolCallStreamer
 
@@ -209,9 +210,14 @@ class OVGenAI_VLM:
             # streamer and reconstruct the raw tagged output. Their protocol
             # tags are special=True and the VLM decode always strips them, so
             # the plain result text cannot be parsed for reasoning/tool calls.
+            # qwen35: same problem on Qwen4 (its <think>/<tool_call> tags are
+            # special=True), so collect the token IDs and decode them keeping
+            # the protocol tags.
             parser_name = getattr(gen_config, "tool_call_parser", None)
             streamer = None
-            if parser_name == "gemma4":
+            if parser_name == "qwen35":
+                streamer = TokenCollector()
+            elif parser_name == "gemma4":
                 streamer = Gemma4ToolCallStreamer(
                     self.model_path.get_tokenizer(), gen_config
                 )
@@ -230,7 +236,14 @@ class OVGenAI_VLM:
 
             perf_metrics = result.perf_metrics
 
-            if streamer is not None:
+            if isinstance(streamer, TokenCollector):
+                tokenizer = self.model_path.get_tokenizer()
+                text = qwen35_tool_parse.decode_keeping_tags(
+                    tokenizer,
+                    streamer.tokens,
+                    qwen35_tool_parse.protocol_tag_ids(tokenizer),
+                )
+            elif streamer is not None:
                 text = streamer.raw_text
             else:
                 text = result.texts[0] if getattr(result, "texts", None) else ""

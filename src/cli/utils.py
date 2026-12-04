@@ -13,6 +13,9 @@ TOOL_CALL_TYPES = {
     "Gemma4UnifiedForConditionalGeneration": "gemma4",
     "Qwen3_5ForConditionalGeneration": "qwen35",
     "Qwen3_5MoeForConditionalGeneration": "qwen35",
+    # Qwen4 emits the same <tool_call><function=...><parameter=...> XML as Qwen3.5.
+    "Qwen4MoeForConditionalGeneration": "qwen35",
+    "Qwen4ExpForConditionalGeneration": "qwen35",
 }
 
 def validate_model_path(model_path):

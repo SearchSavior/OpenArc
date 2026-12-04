@@ -44,6 +44,20 @@ def _iter_text_fragments(node: Any) -> Iterable[str]:
     yield str(node)
 
 
+def is_thinking_enabled(chat_template_kwargs: Dict[str, Any] | None) -> bool:
+    """Whether the chat template opens a think block for the generation prompt.
+
+    Thinking is on unless the request turns it off: ``enable_thinking=False``
+    (Qwen3.5, Gemma4, ...) or ``reasoning_effort="off"`` (Qwen4, whose template
+    then pre-closes an empty ``<think></think>`` block).
+    """
+    if not chat_template_kwargs:
+        return True
+    if not bool(chat_template_kwargs.get("enable_thinking", True)):
+        return False
+    return chat_template_kwargs.get("reasoning_effort") != "off"
+
+
 def flatten_message_content(content: Any) -> str:
     """Return a string representation suitable for chat templating."""
 

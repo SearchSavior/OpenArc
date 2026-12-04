@@ -1486,3 +1486,161 @@ def test_infer_invalid(tmp_path) -> None:
 
     assert resolve_tool_call_parser(str(tmp_path)) is None
 
+
+
+# ---- Qwen4: shared qwen35 XML format, protocol tags marked special=True ----
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"],
+)
+def test_qwen4_architectures_default_to_qwen35_parser(tmp_path, architecture) -> None:
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": [architecture]}))
+    assert TOOL_CALL_TYPES[architecture] == "qwen35"
+    assert resolve_tool_call_parser(str(tmp_path)) == "qwen35"
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        (None, True),
+        ({}, True),
+        ({"enable_thinking": True}, True),
+        ({"enable_thinking": False}, False),
+        ({"reasoning_effort": "high"}, True),
+        ({"reasoning_effort": "low"}, True),
+        ({"reasoning_effort": "off"}, False),
+        ({"enable_thinking": True, "reasoning_effort": "off"}, False),
+    ],
+)
+def test_is_thinking_enabled(kwargs, expected) -> None:
+    from src.server.utils.chat import is_thinking_enabled
+
+    assert is_thinking_enabled(kwargs) is expected
+
+
+class _SpecialTagTokenizer:
+    """Character-level stand-in for a Qwen4 OV tokenizer.
+
+    The protocol tags and <|im_end|> are single special tokens that decode()
+    drops (skip_special_tokens=True), exactly like the real Qwen4 export.
+    """
+
+    SPECIALS = {
+        qwen35.TOOL_OPEN: qwen35.TOOL_OPEN_ID,
+        qwen35.TOOL_CLOSE: qwen35.TOOL_CLOSE_ID,
+        qwen35.THINK_OPEN: 248068,
+        qwen35.THINK_CLOSE: 248069,
+        "<|im_end|>": 248046,
+    }
+
+    def __init__(self):
+        self._by_id = {v: k for k, v in self.SPECIALS.items()}
+
+    def tokenize(self, text: str) -> List[int]:
+        ids: List[int] = []
+        i = 0
+        while i < len(text):
+            for tag, tag_id in self.SPECIALS.items():
+                if text.startswith(tag, i):
+                    ids.append(tag_id)
+                    i += len(tag)
+                    break
+            else:
+                ids.append(ord(text[i]))
+                i += 1
+        return ids
+
+    def encode(self, text: str):
+        data = SimpleNamespace(tolist=lambda: [self.tokenize(text)])
+        return SimpleNamespace(input_ids=SimpleNamespace(data=data))
+
+    def decode(self, ids, skip_special_tokens: bool = True) -> str:
+        return "".join(
+            ("" if skip_special_tokens else self._by_id[i]) if i in self._by_id else chr(i)
+            for i in ids
+        )
+
+
+QWEN4_OUTPUT = (
+    "pondering"
+    + qwen35.THINK_CLOSE
+    + "Let me check."
+    + qwen35.TOOL_OPEN
+    + "\n<function=get_weather>\n<parameter=location>\nWarsaw\n</parameter>\n</function>\n"
+    + qwen35.TOOL_CLOSE
+    + "<|im_end|>"
+)
+
+
+def test_protocol_tag_ids_and_decode_keeping_tags() -> None:
+    tok = _SpecialTagTokenizer()
+    tag_ids = qwen35.protocol_tag_ids(tok)
+    assert tag_ids == {
+        qwen35.TOOL_OPEN_ID: qwen35.TOOL_OPEN,
+        qwen35.TOOL_CLOSE_ID: qwen35.TOOL_CLOSE,
+        248068: qwen35.THINK_OPEN,
+        248069: qwen35.THINK_CLOSE,
+    }
+    ids = tok.tokenize(QWEN4_OUTPUT)
+    # plain decode loses every tag, so the output cannot be parsed
+    assert qwen35.THINK_CLOSE not in tok.decode(ids)
+    # tags are restored, <|im_end|> is still stripped
+    assert qwen35.decode_keeping_tags(tok, ids, tag_ids) == QWEN4_OUTPUT[: -len("<|im_end|>")]
+
+
+def test_parse_generation_on_qwen4_decoded_output() -> None:
+    tok = _SpecialTagTokenizer()
+    text = qwen35.decode_keeping_tags(
+        tok, tok.tokenize(QWEN4_OUTPUT), qwen35.protocol_tag_ids(tok)
+    )
+    reasoning, content, tool_calls = qwen35.parse_generation(text, QWEN_TOOLS)
+    assert reasoning == "pondering"
+    assert content == "Let me check."
+    assert tool_calls is not None and len(tool_calls) == 1
+
+
+def test_qwen35_tool_streamer_splits_reasoning_with_special_think_tags() -> None:
+    tok = _SpecialTagTokenizer()
+    gen_config = SimpleNamespace(chat_template_kwargs={}, tools=QWEN_TOOLS)
+    streamer = qwen35.Qwen35ToolCallStreamer(tok, gen_config)
+    for tid in tok.tokenize(QWEN4_OUTPUT):
+        streamer.write(tid)
+    streamer.end()
+
+    deltas: List[Dict[str, Any]] = []
+    while not streamer.text_queue.empty():
+        item = streamer.text_queue.get_nowait()
+        if item is not None:
+            deltas.extend(item["chat_delta"])
+    reasoning = "".join(d.get("reasoning_content", "") for d in deltas)
+    content = "".join(d.get("content", "") for d in deltas)
+    names = [
+        frag["function"]["name"]
+        for d in deltas
+        for frag in d.get("tool_calls", [])
+        if frag.get("function", {}).get("name")
+    ]
+    assert reasoning == "pondering"
+    assert content.strip() == "Let me check."
+    assert names == ["get_weather"]
+
+
+@pytest.mark.parametrize("parser, expect_tags", [("qwen35", True), ("hermes", False)])
+def test_chunk_streamer_keeps_qwen_tags_only_for_qwen35(parser, expect_tags) -> None:
+    from src.engine.ov_genai.streamers import ChunkStreamer
+
+    tok = _SpecialTagTokenizer()
+    gen_config = SimpleNamespace(stream_chunk_tokens=1, tool_call_parser=parser)
+    streamer = ChunkStreamer(tok, gen_config)
+    for tid in tok.tokenize("why" + qwen35.THINK_CLOSE + "answer<|im_end|>"):
+        streamer.write(tid)
+    streamer.end()
+
+    text = ""
+    while not streamer.text_queue.empty():
+        item = streamer.text_queue.get_nowait()
+        if item is not None:
+            text += item
+    assert text == ("why" + qwen35.THINK_CLOSE + "answer" if expect_tags else "whyanswer")

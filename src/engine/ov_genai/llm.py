@@ -22,6 +22,7 @@ from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_Gen
 from src.server.model_registry import ModelRegistry
 from src.server.schemas.registration import ModelLoadConfig
 from src.engine.ov_genai.streamers import ensure_tool_call_parser, select_streamer
+from src.engine.ov_genai.tool_parse import qwen35 as qwen35_tool_parse
 from src.server.utils.chat import flatten_messages
 
 logger = logging.getLogger(__name__)
@@ -109,14 +110,20 @@ class OVGenAI_LLM:
         decoder_tokenizer = self.model.get_tokenizer()
         # gemma4/museglimmer protocol tags are special=True: keep them in the
         # decoded text so the route-level parse_generation can split
-        # reasoning/tool calls.
-        keep_special = getattr(gen_config, "tool_call_parser", None) in (
-            "gemma4", "museglimmer",
-        )
-        text = (
-            decoder_tokenizer.decode(result.tokens, skip_special_tokens=not keep_special)[0]
-            if getattr(result, "tokens", None) else ""
-        )
+        # reasoning/tool calls. qwen35 keeps only its <think>/<tool_call> tags
+        # (special=True in Qwen4) and still drops <|im_end|>.
+        parser_name = getattr(gen_config, "tool_call_parser", None)
+        keep_special = parser_name in ("gemma4", "museglimmer")
+        if not getattr(result, "tokens", None):
+            text = ""
+        elif parser_name == "qwen35":
+            text = qwen35_tool_parse.decode_keeping_tags(
+                decoder_tokenizer,
+                result.tokens[0],
+                qwen35_tool_parse.protocol_tag_ids(decoder_tokenizer),
+            )
+        else:
+            text = decoder_tokenizer.decode(result.tokens, skip_special_tokens=not keep_special)[0]
 
         metrics_dict = self.collect_metrics(gen_config, perf_metrics)
         yield metrics_dict

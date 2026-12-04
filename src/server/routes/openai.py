@@ -46,6 +46,7 @@ from src.server.schemas.requests_openai import (
     OpenArcASRConfig,
     RerankRequest,
 )
+from src.server.utils.chat import is_thinking_enabled
 from src.server.utils.merge import build_config, defaults_for_record
 from src.engine.ov_genai.tool_parse import gemma4, hermes, museglimmer, qwen35
 
@@ -275,11 +276,7 @@ async def openai_chat_completions(
         created_ts = int(time.time())
         request_id = f"ov-{uuid.uuid4().hex[:24]}"
 
-        thinking_enabled = True
-        if chat_template_kwargs:
-            thinking_enabled = chat_template_kwargs.get(
-                "enable_thinking", True
-            )
+        thinking_enabled = is_thinking_enabled(chat_template_kwargs)
 
         if generation_config.stream:
 
