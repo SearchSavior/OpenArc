@@ -39,8 +39,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from openvino_genai import IncrementalParser, StreamerBase, StreamingStatus
 
-from src.server.utils.chat import is_thinking_enabled
-
 logger = logging.getLogger(__name__)
 
 # Qwen3.5/Qwen4 XML format. Boundary tags are single tokens (special=False in
@@ -60,10 +58,6 @@ THINK_CLOSE = "</think>"
 TOOL_OPEN_ID = 248058
 TOOL_CLOSE_ID = 248059
 BOUNDARY_IDS = (TOOL_OPEN_ID, TOOL_CLOSE_ID)
-
-# Parser names served by this module: qwen4 (Qwen4-MoE) emits the same XML and
-# differs only in its template's thinking switch (see is_thinking_enabled).
-QWEN_XML_PARSERS = ("qwen35", "qwen4")
 
 # Tags whose text the parsers need to see. Qwen4 tokenizers mark them
 # special=True, so a plain decode() (skip_special_tokens=True) drops them.
@@ -596,14 +590,12 @@ class Qwen35ToolCallStreamer(StreamerBase):
 
     def __init__(self, tokenizer, gen_config):
         super().__init__()
-        # Thinking on -> the chat template injects the opening think tag into
-        # the prompt, so the stream starts inside a think block. With
-        # enable_thinking=False (or reasoning_effort="off" on the qwen4 parser)
-        # the template pre-closes the block and the keep-splitter is disabled.
-        thinking = is_thinking_enabled(
-            getattr(gen_config, "chat_template_kwargs", None),
-            getattr(gen_config, "tool_call_parser", None),
-        )
+        # enable_thinking=True -> the chat template injects the opening think
+        # tag into the prompt, so the stream starts inside a think block.
+        # With enable_thinking=False the keep-splitter is disabled entirely.
+        thinking = True
+        if getattr(gen_config, "chat_template_kwargs", None):
+            thinking = bool(gen_config.chat_template_kwargs.get("enable_thinking", True))
         self._reasoning = ReasoningSplitter(enabled=thinking)
         self.tool_parser = QwenXMLToolParser()
         self.tool_parser.on_fragment = self._collect_fragment

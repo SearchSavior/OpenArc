@@ -70,7 +70,7 @@ class OVGenAI_GenConfig(BaseModel):
         description=(
             "Name of the server-side tool-call parser registered for the model "
             "(e.g. 'qwen35'). Set by /v1/chat/completions; when tools are present "
-            "and the parser is qwen35 or qwen4, the engine streams with the token-ID "
+            "and the parser is qwen35, the engine streams with the token-ID "
             "Qwen35ToolCallStreamer instead of ChunkStreamer (stream_chunk_tokens "
             "does not apply to that path). gemma4 requests use the token-ID "
             "Gemma4ToolCallStreamer whenever tools are present or thinking is "

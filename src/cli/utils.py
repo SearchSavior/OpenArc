@@ -13,11 +13,7 @@ TOOL_CALL_TYPES = {
     "Gemma4UnifiedForConditionalGeneration": "gemma4",
     "Qwen3_5ForConditionalGeneration": "qwen35",
     "Qwen3_5MoeForConditionalGeneration": "qwen35",
-    # Qwen4-MoE: Qwen3.5 XML, but its template also switches thinking with
-    # reasoning_effort ("off" pre-closes <think></think>).
-    "Qwen4MoeForConditionalGeneration": "qwen4",
-    # Qwen3.8-Flash-Next: reasoning_effort (xhigh|medium|low) only tunes the
-    # system prompt; thinking is switched by enable_thinking as in Qwen3.5.
+    "Qwen4MoeForConditionalGeneration": "qwen35",
     "Qwen4ExpForConditionalGeneration": "qwen35",
 }
 

@@ -124,6 +124,6 @@ optimum-cli export openvino -m Qwen/Qwen4-35B-A3B --task image-text-to-text --we
 
 The export writes the `tokenizer-compat` tokenizer and Jinja chat template into the model folder, so no `trust_remote_code` is needed at runtime. It also writes the n-gram embeddings model, which always runs on CPU, and an MTP head. Register the model with `--model-type vlm`. An image-text-to-text export does not load as `llm`.
 
-- **Tool calls:** `openarc add` picks `tool_call_parser: qwen4` automatically. It parses the same XML as `qwen35`, but it also knows Qwen4's `reasoning_effort` thinking switch, which other templates ignore.
-- **Thinking:** Thinking is on by default. Turn it off with `chat_template_kwargs` `{"enable_thinking": false}`, or set the effort with `{"reasoning_effort": "xhigh" | "high" | "low" | "off"}`. Don't combine `enable_thinking: false` with an effort other than `off`, because the template rejects it. `preserve_thinking` (default `true`) controls whether earlier reasoning stays in the conversation.
+- **Tool calls:** `openarc add` picks `tool_call_parser: qwen35`. Qwen4 uses the same XML tool-call format as Qwen3.5.
+- **Thinking:** `chat_template_kwargs` go to the chat template unchanged. As with the other parsers, OpenArc reads only `enable_thinking` to know whether output starts inside a think block, so turn thinking off with `{"enable_thinking": false}`. The model card says this is equivalent to `reasoning_effort: "off"`. Use `reasoning_effort` (`xhigh`, `high` or `low`) only to set the effort level while thinking is on.
 - **MTP speculative decoding:** Pass the model folder itself as the draft model, for example `--draft-model-path` set to the same path as `--model-path`, together with `--num-assistant-tokens`.

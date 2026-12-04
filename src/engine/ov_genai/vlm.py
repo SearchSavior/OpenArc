@@ -215,7 +215,7 @@ class OVGenAI_VLM:
             # the protocol tags.
             parser_name = getattr(gen_config, "tool_call_parser", None)
             streamer = None
-            if parser_name in qwen35_tool_parse.QWEN_XML_PARSERS:
+            if parser_name == "qwen35":
                 streamer = TokenCollector()
             elif parser_name == "gemma4":
                 streamer = Gemma4ToolCallStreamer(

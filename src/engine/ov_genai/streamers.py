@@ -4,7 +4,6 @@ import asyncio
 
 from openvino_genai import StreamerBase
 from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_GenConfig
-from src.server.utils.chat import is_thinking_enabled
 from src.engine.ov_genai.tool_parse import gemma4 as gemma4_tool_parse
 from src.engine.ov_genai.tool_parse import museglimmer as museglimmer_tool_parse
 from src.engine.ov_genai.tool_parse import qwen35 as qwen35_tool_parse
@@ -16,7 +15,7 @@ class ChunkStreamer(StreamerBase):
     - tokens_len == 1 → token-by-token streaming.
     - tokens_len  > 1 → emit after every N tokens.
     Uses cumulative decode + delta slicing to avoid subword boundary artifacts.
-    For qwen35/qwen4-parser requests the <think>/<tool_call> tag text is kept even
+    For qwen35-parser requests the <think>/<tool_call> tag text is kept even
     when the tokenizer marks those tags special (Qwen4), so the route-level
     Qwen35StreamParser can still split reasoning.
     """
@@ -25,7 +24,7 @@ class ChunkStreamer(StreamerBase):
         self.decoder_tokenizer = decoder_tokenizer
         self._tag_ids = (
             qwen35_tool_parse.protocol_tag_ids(decoder_tokenizer)
-            if getattr(gen_config, "tool_call_parser", None) in qwen35_tool_parse.QWEN_XML_PARSERS
+            if getattr(gen_config, "tool_call_parser", None) == "qwen35"
             else {}
         )
         self.tokens_len = (gen_config.stream_chunk_tokens)  # enforce at least 1
@@ -144,12 +143,12 @@ def select_streamer(tokenizer, gen_config: OVGenAI_GenConfig) -> StreamerBase:
     on .text_queue, so consumers are unaffected.
     """
     parser_name = getattr(gen_config, "tool_call_parser", None)
-    if gen_config.tools and parser_name in qwen35_tool_parse.QWEN_XML_PARSERS:
+    if gen_config.tools and parser_name == "qwen35":
         return qwen35_tool_parse.Qwen35ToolCallStreamer(tokenizer, gen_config)
     if parser_name == "gemma4":
-        thinking = is_thinking_enabled(
-            getattr(gen_config, "chat_template_kwargs", None), parser_name
-        )
+        thinking = True
+        if getattr(gen_config, "chat_template_kwargs", None):
+            thinking = bool(gen_config.chat_template_kwargs.get("enable_thinking", True))
         if gen_config.tools or thinking:
             return gemma4_tool_parse.Gemma4ToolCallStreamer(tokenizer, gen_config)
     if parser_name == "museglimmer":

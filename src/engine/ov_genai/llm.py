@@ -116,7 +116,7 @@ class OVGenAI_LLM:
         keep_special = parser_name in ("gemma4", "museglimmer")
         if not getattr(result, "tokens", None):
             text = ""
-        elif parser_name in qwen35_tool_parse.QWEN_XML_PARSERS:
+        elif parser_name == "qwen35":
             text = qwen35_tool_parse.decode_keeping_tags(
                 decoder_tokenizer,
                 result.tokens[0],

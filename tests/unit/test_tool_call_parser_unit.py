@@ -1492,77 +1492,12 @@ def test_infer_invalid(tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
-    "architecture, parser",
-    [
-        # Qwen4-MoE template switches thinking with reasoning_effort too
-        ("Qwen4MoeForConditionalGeneration", "qwen4"),
-        # Qwen3.8-Flash-Next: reasoning_effort only tunes the system prompt
-        ("Qwen4ExpForConditionalGeneration", "qwen35"),
-    ],
+    "architecture", ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"]
 )
-def test_qwen4_architectures_default_parser(tmp_path, architecture, parser) -> None:
+def test_qwen4_architectures_default_to_qwen35_parser(tmp_path, architecture) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"architectures": [architecture]}))
-    assert TOOL_CALL_TYPES[architecture] == parser
-    assert resolve_tool_call_parser(str(tmp_path)) == parser
-
-
-def test_qwen4_parser_is_registered() -> None:
-    assert ToolCallParser("qwen4") is ToolCallParser.QWEN4_PARSER
-    assert openai_routes._TOOL_PARSERS["qwen4"] is qwen35
-    assert "qwen4" in qwen35.QWEN_XML_PARSERS
-
-
-@pytest.mark.parametrize(
-    "kwargs, parser, expected",
-    [
-        (None, "qwen4", True),
-        ({}, "qwen4", True),
-        ({"enable_thinking": True}, "qwen4", True),
-        ({"enable_thinking": False}, "qwen4", False),
-        ({"reasoning_effort": "high"}, "qwen4", True),
-        ({"reasoning_effort": "low"}, "qwen4", True),
-        ({"reasoning_effort": "off"}, "qwen4", False),
-        ({"enable_thinking": True, "reasoning_effort": "off"}, "qwen4", False),
-        # Templates that ignore reasoning_effort keep thinking, so their
-        # parsers must keep splitting reasoning.
-        ({"reasoning_effort": "off"}, "qwen35", True),
-        ({"reasoning_effort": "off"}, "hermes", True),
-        ({"reasoning_effort": "off"}, "gemma4", True),
-        ({"reasoning_effort": "off"}, None, True),
-        ({"enable_thinking": False}, "qwen35", False),
-        ({"enable_thinking": False}, "hermes", False),
-    ],
-)
-def test_is_thinking_enabled(kwargs, parser, expected) -> None:
-    from src.server.utils.chat import is_thinking_enabled
-
-    assert is_thinking_enabled(kwargs, parser) is expected
-
-
-@pytest.mark.parametrize("parser, thinking", [("qwen4", False), ("qwen35", True)])
-def test_tool_streamer_reasoning_effort_off_follows_parser(parser, thinking) -> None:
-    tok = _SpecialTagTokenizer()
-    gen_config = SimpleNamespace(
-        chat_template_kwargs={"reasoning_effort": "off"}, tools=QWEN_TOOLS, tool_call_parser=parser
-    )
-    streamer = qwen35.Qwen35ToolCallStreamer(tok, gen_config)
-    assert streamer._reasoning.in_reasoning is thinking
-
-
-def test_select_streamer_routes_qwen4_like_qwen35(monkeypatch: pytest.MonkeyPatch) -> None:
-    from src.engine.ov_genai import streamers as streamers_mod
-
-    class _FakeToolStreamer:
-        def __init__(self, tokenizer, gen_config):
-            pass
-
-    monkeypatch.setattr(
-        streamers_mod.qwen35_tool_parse, "Qwen35ToolCallStreamer", _FakeToolStreamer
-    )
-    config = SimpleNamespace(
-        tools=[{"type": "function"}], tool_call_parser="qwen4", chat_template_kwargs={}
-    )
-    assert isinstance(streamers_mod.select_streamer(object(), config), _FakeToolStreamer)
+    assert TOOL_CALL_TYPES[architecture] == "qwen35"
+    assert resolve_tool_call_parser(str(tmp_path)) == "qwen35"
 
 
 class _SpecialTagTokenizer:
@@ -1673,7 +1608,7 @@ def test_qwen35_tool_streamer_splits_reasoning_with_special_think_tags() -> None
 
 
 @pytest.mark.parametrize(
-    "parser, expect_tags", [("qwen35", True), ("qwen4", True), ("hermes", False)]
+    "parser, expect_tags", [("qwen35", True), ("hermes", False)]
 )
 def test_chunk_streamer_keeps_qwen_tags_only_for_qwen35(parser, expect_tags) -> None:
     from src.engine.ov_genai.streamers import ChunkStreamer
@@ -1691,45 +1626,3 @@ def test_chunk_streamer_keeps_qwen_tags_only_for_qwen35(parser, expect_tags) -> 
         if item is not None:
             text += item
     assert text == ("why" + qwen35.THINK_CLOSE + "answer" if expect_tags else "whyanswer")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "parser, text, expected_reasoning, expected_content",
-    [
-        # Qwen4 template pre-closes <think></think> for effort "off": all content.
-        ("qwen4", "Just an answer.", "", "Just an answer."),
-        # Qwen3.5 template ignores reasoning_effort and still thinks: the
-        # parser must keep splitting reasoning.
-        ("qwen35", " pondering" + qwen35.THINK_CLOSE + "Just an answer.", " pondering", "Just an answer."),
-    ],
-)
-async def test_streaming_reasoning_effort_off_is_parser_specific(
-    monkeypatch: pytest.MonkeyPatch, parser, text, expected_reasoning, expected_content
-) -> None:
-    class _Workers:
-        async def stream_generate(self, model_name: str, generation_config: Any) -> AsyncIterator[Any]:
-            for i in range(0, len(text), 5):
-                yield text[i : i + 5]
-            yield {"metrics": {"input_token": 2, "new_token": 3, "total_token": 5}}
-
-        async def infer_cancel(self, request_id: str) -> None:
-            return None
-
-    monkeypatch.setattr(openai_routes, "_workers", _Workers())
-    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(parser))
-
-    request = OpenAIChatCompletionRequest(
-        model="demo-model",
-        messages=[{"role": "user", "content": "Hi"}],
-        chat_template_kwargs={"reasoning_effort": "off"},
-        stream=True,
-    )
-    response = await openai_routes.openai_chat_completions(request, _DummyRequest())
-    chunks: List[bytes] = [chunk async for chunk in response.body_iterator]
-
-    payloads = [json.loads(p) for p in _extract_sse_payloads(chunks) if p != "[DONE]"]
-    reasoning = "".join(p["choices"][0]["delta"].get("reasoning_content", "") for p in payloads[:-1])
-    content = "".join(p["choices"][0]["delta"].get("content", "") for p in payloads[:-1])
-    assert reasoning == expected_reasoning
-    assert content == expected_content
