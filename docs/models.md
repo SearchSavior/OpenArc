@@ -113,3 +113,17 @@ Previous reasoning is also retained within a conversation. You can enable or dis
 
 For example, to enable thinking and disable previous reasoning, you would pass `chat_template_kwargs` with a value of `{"enable_thinking": true, "preserve_previous_think": false}`.
 
+
+**Qwen4-MoE**
+
+[Qwen4-MoE](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`model_type: qwen4_moe`) runs as a `vlm`. It needs the OpenVINO GenAI nightly that OpenArc pins. Releases up to 2026.5 only know `qwen4_exp`. Converting the model needs optimum-intel main and transformers >= 5.26:
+
+```bash
+optimum-cli export openvino -m Qwen/Qwen4-35B-A3B --task image-text-to-text --weight-format int4 Qwen4-35B-A3B-int4-ov
+```
+
+The export writes the `tokenizer-compat` tokenizer and Jinja chat template into the model folder, so no `trust_remote_code` is needed at runtime. It also writes the n-gram embeddings model, which always runs on CPU, and an MTP head. Register the model with `--model-type vlm`. An image-text-to-text export does not load as `llm`.
+
+- **Tool calls:** `openarc add` picks `tool_call_parser: qwen35`. Qwen4 uses the same XML tool-call format as Qwen3.5.
+- **Thinking:** `chat_template_kwargs` go to the chat template unchanged. As with the other parsers, OpenArc reads only `enable_thinking` to know whether output starts inside a think block, so turn thinking off with `{"enable_thinking": false}`. The model card says this is equivalent to `reasoning_effort: "off"`. Use `reasoning_effort` (`xhigh`, `high` or `low`) only to set the effort level while thinking is on.
+- **MTP speculative decoding:** Pass the model folder itself as the draft model, for example `--draft-model-path` set to the same path as `--model-path`, together with `--num-assistant-tokens`.
