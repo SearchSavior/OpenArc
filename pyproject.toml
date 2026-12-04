@@ -21,7 +21,11 @@ dependencies = [
     "misaki[en]>=0.9.4",
     "openai>=2.2.0",
     "openai-agents>=0.4.2",
-    "openvino-genai>=2026.3.1",
+    # qwen4_moe needs openvino.genai master (9b9c388, "Add qwen4_moe model type support").
+    # Until a release carries it, the OpenVINO stack comes from the nightly index (see [tool.uv.sources]).
+    "openvino>=2027.0.0.dev20261203",
+    "openvino-genai>=2027.0.0.0.dev20261203",
+    "openvino-tokenizers>=2027.0.0.0.dev20261203",
     "optimum[openvino]>=2.2.0",
     "pip>=25.2",
     "pybind11>=3.0.4",
@@ -59,6 +63,11 @@ openarc = "src.cli:cli"
 package = true
 
 [[tool.uv.index]]
+name = "openvino-nightly"
+url = "https://storage.openvinotoolkit.org/simple/wheels/nightly"
+explicit = true
+
+[[tool.uv.index]]
 name = "pytorch-cpu" 
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
@@ -66,6 +75,9 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
+openvino = { index = "openvino-nightly" }
+openvino-genai = { index = "openvino-nightly" }
+openvino-tokenizers = { index = "openvino-nightly" }
 
 [tool.pytest.ini_options]
 minversion = "8.0"
