@@ -58,6 +58,7 @@ router = APIRouter(prefix="/v1")
 # Tool-call parser modules keyed by ModelLoadConfig.tool_call_parser value.
 _TOOL_PARSERS = {
     "qwen35": qwen35,
+    "qwen4": qwen35,  # same XML; thinking switch differs (is_thinking_enabled)
     "hermes": hermes,
     "gemma4": gemma4,
     "museglimmer": museglimmer,
@@ -231,7 +232,7 @@ async def openai_chat_completions(
         if tool_parser_name is None and request.tools:
             raise ValueError(
                 f"Model '{request.model}' has no tool_call_parser configured; "
-                "set one under load_config in config.yaml (tool_call_parser: qwen35|hermes|gemma4|museglimmer')"
+                "set one under load_config in config.yaml (tool_call_parser: qwen35|qwen4|hermes|gemma4|museglimmer')"
             )
         parser_module = _TOOL_PARSERS.get(tool_parser_name) if tool_parser_name else None
 
@@ -276,7 +277,7 @@ async def openai_chat_completions(
         created_ts = int(time.time())
         request_id = f"ov-{uuid.uuid4().hex[:24]}"
 
-        thinking_enabled = is_thinking_enabled(chat_template_kwargs)
+        thinking_enabled = is_thinking_enabled(chat_template_kwargs, tool_parser_name)
 
         if generation_config.stream:
 

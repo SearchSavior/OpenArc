@@ -124,6 +124,6 @@ optimum-cli export openvino -m Qwen/Qwen4-35B-A3B --task image-text-to-text --we
 
 The export writes the `tokenizer-compat` tokenizer and Jinja chat template into the model folder, so no `trust_remote_code` is needed at runtime. It also writes the n-gram embeddings model, which always runs on CPU, and an MTP head. Register the model with `--model-type vlm`. An image-text-to-text export does not load as `llm`.
 
-- **Tool calls:** Qwen4 uses the Qwen3.5 XML format, so `openarc add` picks `tool_call_parser: qwen35` automatically.
+- **Tool calls:** `openarc add` picks `tool_call_parser: qwen4` automatically. It parses the same XML as `qwen35`, but it also knows Qwen4's `reasoning_effort` thinking switch, which other templates ignore.
 - **Thinking:** Thinking is on by default. Turn it off with `chat_template_kwargs` `{"enable_thinking": false}`, or set the effort with `{"reasoning_effort": "xhigh" | "high" | "low" | "off"}`. Don't combine `enable_thinking: false` with an effort other than `off`, because the template rejects it. `preserve_thinking` (default `true`) controls whether earlier reasoning stays in the conversation.
 - **MTP speculative decoding:** Pass the model folder itself as the draft model, for example `--draft-model-path` set to the same path as `--model-path`, together with `--num-assistant-tokens`.

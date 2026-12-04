@@ -9,7 +9,7 @@ There are a few different blocks in a models config that accept different parame
 - engine: ovgenai, openvino, optimum
 - model_type: llm, vlm, whisper, kokoro, emb, rerank, qwen3_tts_*, diffusion
 - device: device for this model
-- tool_call_parser: gemma4, qwen35, hermes
+- tool_call_parser: qwen35, qwen4, hermes, gemma4, museglimmer
 
 ### scheduler_config
 

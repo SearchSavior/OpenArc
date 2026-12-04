@@ -106,10 +106,10 @@ class ContextWindowType(click.ParamType):
     type=float,
     help='Confidence threshold for accepting draft tokens.')
 @click.option('--tool-call-parser',
-    type=click.Choice(['qwen35', 'hermes', 'gemma4', 'museglimmer']),
+    type=click.Choice(['qwen35', 'qwen4', 'hermes', 'gemma4', 'museglimmer']),
     required=False,
     default=None,
-    help='Tool-call output format for this model (qwen35 XML, hermes JSON, gemma4 call syntax, or museglimmer Harmony atem). llm/vlm only; required for tool calling.')
+    help='Tool-call output format for this model (qwen35 XML, qwen4 = qwen35 XML with Qwen4 reasoning_effort thinking control, hermes JSON, gemma4 call syntax, or museglimmer Harmony atem). llm/vlm only; required for tool calling.')
 @click.option('--context-window', '--cw',
     type=ContextWindowType(),
     required=False,

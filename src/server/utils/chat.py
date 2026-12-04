@@ -44,18 +44,26 @@ def _iter_text_fragments(node: Any) -> Iterable[str]:
     yield str(node)
 
 
-def is_thinking_enabled(chat_template_kwargs: Dict[str, Any] | None) -> bool:
-    """Whether the chat template opens a think block for the generation prompt.
+def is_thinking_enabled(
+    chat_template_kwargs: Dict[str, Any] | None,
+    tool_call_parser: str | None = None,
+) -> bool:
+    """Whether the chat template leaves the generation prompt thinking.
 
-    Thinking is on unless the request turns it off: ``enable_thinking=False``
-    (Qwen3.5, Gemma4, ...) or ``reasoning_effort="off"`` (Qwen4, whose template
-    then pre-closes an empty ``<think></think>`` block).
+    The switch belongs to the model's template, so it is resolved per tool-call
+    parser. ``enable_thinking=False`` turns thinking off for every template
+    that reads it (Qwen3/3.5/4, Gemma4, Nemotron, ...). Only the Qwen4 template
+    (``qwen4`` parser) also reads ``reasoning_effort``, where ``"off"``
+    pre-closes an empty ``<think></think>`` block; other templates ignore that
+    key and keep thinking, so it must not switch their parsers off.
     """
     if not chat_template_kwargs:
         return True
     if not bool(chat_template_kwargs.get("enable_thinking", True)):
         return False
-    return chat_template_kwargs.get("reasoning_effort") != "off"
+    if tool_call_parser == "qwen4":
+        return chat_template_kwargs.get("reasoning_effort") != "off"
+    return True
 
 
 def flatten_message_content(content: Any) -> str:
