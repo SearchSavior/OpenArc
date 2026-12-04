@@ -144,11 +144,12 @@ class OVGenAI_LLM:
             # Chat template tokenization for messages (used by /v1/chat/completions endpoint)
             prompt_token_ids = self.prepare_inputs(gen_config.messages, gen_config.tools, gen_config.chat_template_kwargs)
 
-        # DEBUG: Log what we're about to send
-        logger.error(f"[DEBUG] draft_model_loaded: {getattr(self, 'draft_model_loaded', False)}")
-        logger.error(f"[DEBUG] self.model_num_assistant_tokens: {getattr(self, 'model_num_assistant_tokens', 'NOT SET')}")
-        logger.error(f"[DEBUG] generation_kwargs.num_assistant_tokens: {getattr(generation_kwargs, 'num_assistant_tokens', 'NOT SET')}")
-        logger.error(f"[DEBUG] generation_kwargs.assistant_confidence_threshold: {getattr(generation_kwargs, 'assistant_confidence_threshold', 'NOT SET')}")
+        logger.debug(
+            "Speculative decoding: draft_model_loaded=%s num_assistant_tokens=%s assistant_confidence_threshold=%s",
+            getattr(self, 'draft_model_loaded', False),
+            getattr(generation_kwargs, 'num_assistant_tokens', None),
+            getattr(generation_kwargs, 'assistant_confidence_threshold', None),
+        )
 
         
         async def _run_generation():

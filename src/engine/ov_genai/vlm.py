@@ -252,11 +252,12 @@ class OVGenAI_VLM:
         ensure_tool_call_parser(gen_config, self.load_config)
         generation_kwargs = self.create_generation_config(gen_config)
 
-        # DEBUG: Log what we're about to send
-        logger.error(f"[DEBUG] draft_model_loaded: {getattr(self, 'draft_model_loaded', False)}")
-        logger.error(f"[DEBUG] self.model_num_assistant_tokens: {getattr(self, 'model_num_assistant_tokens', 'NOT SET')}")
-        logger.error(f"[DEBUG] generation_kwargs.num_assistant_tokens: {getattr(generation_kwargs, 'num_assistant_tokens', 'NOT SET')}")
-        logger.error(f"[DEBUG] generation_kwargs.assistant_confidence_threshold: {getattr(generation_kwargs, 'assistant_confidence_threshold', 'NOT SET')}")
+        logger.debug(
+            "Speculative decoding: draft_model_loaded=%s num_assistant_tokens=%s assistant_confidence_threshold=%s",
+            getattr(self, 'draft_model_loaded', False),
+            getattr(generation_kwargs, 'num_assistant_tokens', None),
+            getattr(generation_kwargs, 'assistant_confidence_threshold', None),
+        )
 
         decoder_tokenizer = self.model_path.get_tokenizer()
         streamer = select_streamer(decoder_tokenizer, gen_config)
