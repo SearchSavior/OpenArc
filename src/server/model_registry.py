@@ -346,6 +346,7 @@ MODEL_CLASS_REGISTRY = {
     (EngineType.OV_OPTIMUM, ModelType.EMB): "src.engine.optimum.optimum_emb.Optimum_EMB",
     (EngineType.OV_OPTIMUM, ModelType.RERANK): "src.engine.optimum.optimum_rr.Optimum_RR",
     (EngineType.OV_GENAI, ModelType.DIFFUSION): "src.engine.ov_genai.diffusion.OVGenAI_Diffusion",
+    (EngineType.OPENVINO, ModelType.VLM): "src.engine.openvino.qwen4_moe.engine.OV_Qwen4MoeVLM",
 }
 
 async def create_model_instance(load_config: ModelLoadConfig) -> Any:
@@ -363,6 +364,13 @@ async def create_model_instance(load_config: ModelLoadConfig) -> Any:
 
     # Dynamic import and instantiation
     class_path = MODEL_CLASS_REGISTRY[key]
+    if key == (EngineType.OV_GENAI, ModelType.VLM):
+        # VLMPipeline reads exported IR only; a qwen4_moe Hugging Face checkpoint runs on the OpenVINO engine.
+        from src.engine.openvino.qwen4_moe.engine import is_qwen4_moe_checkpoint
+
+        if is_qwen4_moe_checkpoint(load_config.model_path):
+            logger.info(f"{load_config.model_path} is a qwen4_moe checkpoint: using the OpenVINO Qwen4-MoE engine")
+            class_path = MODEL_CLASS_REGISTRY[(EngineType.OPENVINO, ModelType.VLM)]
     module_path, class_name = class_path.rsplit('.', 1)
     module = importlib.import_module(module_path)
     model_class = getattr(module, class_name)

@@ -206,3 +206,85 @@ with Path("audio.wav").open("rb") as f:
 
 print(response.text)
 ```
+
+## Qwen4-MoE (images and video, pure OpenVINO)
+
+Qwen4-MoE (`"model_type": "qwen4_moe"` in `config.json`) runs on its own engine, written in the OpenVINO Python API with
+no OpenVINO GenAI dependency. At load time it builds the language model, the text and n-gram embeddings and the
+three vision models (patch embedding, position table, ViT blocks + merger) as `ov.Model`s directly from the Hugging
+Face safetensors. It then applies the paged-attention transformation and compiles the models. The language model runs
+on a paged KV / linear-attention cache managed in Python. All input preprocessing (chat template, tokenizer, image
+and video processors, M-RoPE positions, vision-tower side inputs) runs in Python with the model's own Hugging Face
+processors.
+
+The graphs are built to match what `optimum-cli export openvino` produces, so the CPU and GPU plugins select the same
+kernels and graph passes as for `VLMPipeline` on an exported IR. Weight compression is requested through the
+`WEIGHT_*` keys described below.
+
+Load it as a VLM with `engine: openvino` and `model_path` pointing at the Hugging Face checkpoint. An `ovgenai`
+VLM load of a qwen4_moe checkpoint is routed to this engine too.
+
+```
+openarc add \
+  --model-name qwen4-moe \
+  --model-path /mnt/models/Qwen4-MoE \
+  --engine openvino \
+  --model-type vlm \
+  --device GPU \
+  --tool-call-parser qwen35 \
+  --cache-dir /mnt/cache/qwen4-moe \
+  --runtime-config '{"WEIGHT_FORMAT": "int4", "WEIGHT_GROUP_SIZE": 128, "WEIGHT_SYM": true}' \
+  --max-num-batched-tokens 2048
+```
+
+- `runtime_config` is passed to `compile_model`. These engine keys are removed from it first:
+    - `WEIGHT_FORMAT` (`int8` or `int4`), `WEIGHT_GROUP_SIZE` (default 128), `WEIGHT_RATIO` (default 1.0) and
+      `WEIGHT_SYM` request NNCF weight compression, with the settings `optimum-cli ... --weight-format` uses:
+        - language model: `INT8_ASYM`, or `INT4_SYM`/`INT4_ASYM` with group size and ratio;
+        - other models: `INT8_SYM`.
+    - Compression needs `nncf`. Without `WEIGHT_FORMAT` the weights stay in the checkpoint's precision, as an fp16
+      export does.
+- `cache_dir` stores the built (and compressed) IR, so later loads skip the build, and also serves as the compiled-blob
+  `CACHE_DIR`.
+- `scheduler_config`:
+    - `max_num_batched_tokens` is the prefill chunk size.
+    - `enable_prefix_caching` (default on) reuses the cached prompt when the next request extends it, as in a
+      multi-turn chat.
+    - `num_kv_blocks` / `cache_size` (GB) cap the cache.
+- Not supported: `draft_model_path` (MTP / speculative decoding) and `response_format` enforcement. Requests run one at
+  a time.
+
+Next to `text`, a user message accepts these content items. Media must be base64 data URLs:
+
+```python
+import base64
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key=os.environ["OPENARC_API_KEY"])
+
+def data_url(path, mime):
+    return f"data:{mime};base64," + base64.b64encode(open(path, "rb").read()).decode()
+
+response = client.chat.completions.create(
+    model="qwen4-moe",
+    messages=[{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": data_url("cat.png", "image/png")}},
+            # an encoded video, decoded with PyAV (pip install av) or OpenCV; "fps" optionally overrides the
+            # container's frame rate
+            {"type": "video_url", "video_url": {"url": data_url("clip.mp4", "video/mp4")}},
+            # or a video as already-decoded frames, with the rate they were taken at
+            {"type": "video", "video": [data_url(f"frame{i}.jpg", "image/jpeg") for i in range(8)], "fps": 2},
+            {"type": "text", "text": "What does the cat do in the clip?"},
+        ],
+    }],
+)
+print(response.choices[0].message.content)
+```
+
+Images go through the checkpoint's image processor (`preprocessor_config.json`). Videos go through the Qwen3-VL video
+processor (`video_preprocessor_config.json`, or its defaults), which samples the frames; each temporal group is
+labelled in the prompt with its timestamp. Metrics include `preprocess (s)` and `vision_encode (s)`. An image or video
+that cannot be decoded fails only that request with HTTP 400, and the model stays loaded.

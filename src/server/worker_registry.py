@@ -13,6 +13,8 @@ from src.engine.ov_genai.llm import OVGenAI_LLM
 from src.engine.ov_genai.vlm import OVGenAI_VLM
 from src.engine.ov_genai.whisper import OVGenAI_Whisper
 from src.engine.audio import AudioDecodeError
+from src.engine.vision import VisionInputError
+from src.engine.openvino.qwen4_moe.engine import OV_Qwen4MoeVLM
 from src.engine.openvino.kokoro import OV_Kokoro
 from src.engine.openvino.qwen3_asr.qwen3_asr import OVQwen3ASR
 from src.engine.openvino.qwen3_tts.qwen3_tts import OVQwen3TTS
@@ -171,7 +173,7 @@ class InferWorker:
         return packet
 
     @staticmethod
-    async def infer_vlm(packet: WorkerPacket, vlm_model: OVGenAI_VLM) -> WorkerPacket:
+    async def infer_vlm(packet: WorkerPacket, vlm_model: Union[OVGenAI_VLM, OV_Qwen4MoeVLM]) -> WorkerPacket:
         """Generate text from image for a single packet using the OVGenAI_VLM pipeline"""
         metrics = None
         final_text = ""
@@ -197,6 +199,11 @@ class InferWorker:
                 if metrics is not None:
                     await packet.stream_queue.put({"metrics": metrics})
                 await packet.stream_queue.put(None)
+        except VisionInputError as e:
+            logger.warning(f"VLM request rejected: {e}")
+            packet.request_error = e
+            if packet.gen_config.stream:
+                await _signal_stream_error(packet, e)
         except Exception as e:
             logger.error("VLM inference failed!", exc_info=True)
             _mark_inference_error(packet, e)
@@ -470,7 +477,7 @@ class QueueWorker:
             model_queue.task_done()
 
     @staticmethod
-    async def queue_worker_vlm(model_name: str, model_queue: asyncio.Queue, vlm_model: OVGenAI_VLM, registry: ModelRegistry):
+    async def queue_worker_vlm(model_name: str, model_queue: asyncio.Queue, vlm_model: Union[OVGenAI_VLM, OV_Qwen4MoeVLM], registry: ModelRegistry):
         """Image model inference worker that processes packets from queue"""
         logger.info(f"[VLM Worker: {model_name}] Started, waiting for packets...")
         while True:
@@ -707,7 +714,7 @@ class WorkerRegistry:
                     task = asyncio.create_task(QueueWorker.queue_worker_llm(record.model_name, q, instance, self._model_registry))
                     self._model_tasks_llm[record.model_name] = task
 
-            elif mt == ModelType.VLM and isinstance(instance, OVGenAI_VLM):
+            elif mt == ModelType.VLM and isinstance(instance, (OVGenAI_VLM, OV_Qwen4MoeVLM)):
                 if record.model_name not in self._model_queues_vlm:
                     q: asyncio.Queue = asyncio.Queue()
                     self._model_queues_vlm[record.model_name] = q
