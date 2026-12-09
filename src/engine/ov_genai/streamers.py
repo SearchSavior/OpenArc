@@ -15,10 +15,18 @@ class ChunkStreamer(StreamerBase):
     - tokens_len == 1 → token-by-token streaming.
     - tokens_len  > 1 → emit after every N tokens.
     Uses cumulative decode + delta slicing to avoid subword boundary artifacts.
+    For qwen35-parser requests the <think>/<tool_call> tag text is kept even
+    when the tokenizer marks those tags special (Qwen4), so the route-level
+    Qwen35StreamParser can still split reasoning.
     """
     def __init__(self, decoder_tokenizer, gen_config: OVGenAI_GenConfig):
         super().__init__()
         self.decoder_tokenizer = decoder_tokenizer
+        self._tag_ids = (
+            qwen35_tool_parse.protocol_tag_ids(decoder_tokenizer)
+            if getattr(gen_config, "tool_call_parser", None) == "qwen35"
+            else {}
+        )
         self.tokens_len = (gen_config.stream_chunk_tokens)  # enforce at least 1
         self.tokens_cache: List[int] = []          # cumulative token buffer
         self.since_last_emit: int = 0              # tokens collected since last emit
@@ -53,7 +61,7 @@ class ChunkStreamer(StreamerBase):
 
         # Only emit when we've reached the chunk boundary
         if self.since_last_emit >= self.tokens_len:
-            text = self.decoder_tokenizer.decode(self.tokens_cache)
+            text = self._decode()
             # Emit only the newly materialized portion
             if len(text) > self.last_print_len:
                 chunk = text[self.last_print_len:]
@@ -67,6 +75,13 @@ class ChunkStreamer(StreamerBase):
 
         return openvino_genai.StreamingStatus.RUNNING
 
+    def _decode(self) -> str:
+        if self._tag_ids:
+            return qwen35_tool_parse.decode_keeping_tags(
+                self.decoder_tokenizer, self.tokens_cache, self._tag_ids
+            )
+        return self.decoder_tokenizer.decode(self.tokens_cache)
+
     def cancel(self) -> None:
         """Signal cancellation of the streaming generation."""
         self._cancelled.set()
@@ -77,12 +92,31 @@ class ChunkStreamer(StreamerBase):
 
     def end(self) -> None:
         # Flush any remaining tokens at the end
-        text = self.decoder_tokenizer.decode(self.tokens_cache)
+        text = self._decode()
         if len(text) > self.last_print_len:
             chunk = text[self.last_print_len:]
             if chunk:
                 self._enqueue(chunk)
         self._enqueue(None)
+
+
+class TokenCollector(StreamerBase):
+    """Collects generated token IDs (non-streaming requests that must decode
+    the output themselves, e.g. VLM results, which only carry decoded text)."""
+
+    def __init__(self):
+        super().__init__()
+        self.tokens: List[int] = []
+
+    def write(self, token: Union[int, List[int]]) -> openvino_genai.StreamingStatus:
+        if isinstance(token, list):
+            self.tokens.extend(int(t) for t in token)
+        else:
+            self.tokens.append(int(token))
+        return openvino_genai.StreamingStatus.RUNNING
+
+    def end(self) -> None:
+        pass
 
 
 def ensure_tool_call_parser(gen_config: OVGenAI_GenConfig, load_config) -> None:
