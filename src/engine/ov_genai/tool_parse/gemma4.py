@@ -8,9 +8,9 @@ detection is mandatory, not just preferred:
     ids (they would be stripped from its own incremental decode otherwise);
     the payload text ('call:name{key:value, ...}') arrives token-less between
     boundaries.
-  - Quote tokens (<|"|>, id 52) are special too, so argument strings arrive
-    UNQUOTED (city:Paris, not city:"Paris"). Values are emitted as JSON
-    strings, no schema-driven type coercion (same decision as qwen35).
+  - Quote tokens (<|"|>, id 52) are intercepted too, so punctuation inside
+    strings cannot terminate an argument. Values remain JSON strings, with
+    nested lists/objects preserved as text (no schema-driven type coercion).
 
 Assistant protocol (chat_template.jinja):
   reasoning : <|channel>thought\n <text> \n<channel|>
@@ -52,6 +52,7 @@ logger = logging.getLogger(__name__)
 # the token-ID path: all of these are special=True tokens.
 TOOL_OPEN = "<|tool_call>"
 TOOL_CLOSE = "<tool_call|>"
+QUOTE = '<|"|>'
 CHANNEL_OPEN = "<|channel>"
 CHANNEL_CLOSE = "<channel|>"
 TURN_END = "<turn|>"
@@ -62,6 +63,7 @@ CALL_PREFIX = "call:"
 # streamer re-checks them via encode lookups at construction time).
 TOOL_OPEN_ID = 48
 TOOL_CLOSE_ID = 49
+QUOTE_ID = 52
 CHANNEL_OPEN_ID = 100
 CHANNEL_CLOSE_ID = 101
 TOOL_BOUNDARY_IDS = (TOOL_OPEN_ID, TOOL_CLOSE_ID)
@@ -72,7 +74,7 @@ OUTSIDE = "outside"   # no open block: text is content (or ramble after a call)
 HEAD = "head"         # awaiting 'call:'
 NAME = "name"         # awaiting '{' that ends the function name
 ARGS_KEY = "args_key"  # awaiting 'key:' (or '}' for a zero-argument call)
-VALUE = "value"       # inside an argument value (brace-depth tracked)
+VALUE = "value"       # inside an argument value (nesting and quotes tracked)
 TAIL = "tail"         # payload closed, awaiting the close boundary
 
 _PAYLOAD_RE = re.compile(r"call:([A-Za-z_][\w]*)\{(.*)\}", re.DOTALL)
@@ -128,6 +130,9 @@ class Gemma4ChannelSplitter:
                     self._reasoning = ""
                 self._state = "content"
                 continue
+            if tid == QUOTE_ID and self._state == "thought":
+                self._reasoning += '"'
+                continue
             passthrough.append(tid)
         if text:
             if self._state == "header":
@@ -171,8 +176,9 @@ class Gemma4ToolCallParser(IncrementalParser):
             {"index": 0, "function": {"arguments": ', "unit": "'}}
             ...
 
-    Values are JSON strings (unquoted in the payload because quote tokens are
-    special=True). With stop_after_tool_call=True the parser requests
+    Values are JSON strings; quote-token boundaries and nested list/object
+    delimiters are tracked across text deltas. With stop_after_tool_call=True
+    the parser requests
     StreamingStatus.TOOL_CALL_STOP right after each complete call; by default
     (False) sequential parallel calls are allowed and generation is only
     stopped when real text follows a completed call.
@@ -197,6 +203,8 @@ class Gemma4ToolCallParser(IncrementalParser):
         self._calls: List[Dict[str, Any]] = []       # completed calls, OpenAI shape
         self._param_index = 0
         self._depth = 0
+        self._quote: Optional[str] = None
+        self._escaped = False
         self._skip_rest = False
         self._stopped = False
         self.errors: List[str] = []
@@ -237,7 +245,18 @@ class Gemma4ToolCallParser(IncrementalParser):
             self._machine(out, final=bool(delta_tokens))
         for token in (delta_tokens or []):
             tid = int(token)
-            if tid in TOOL_BOUNDARY_IDS:
+            if tid == QUOTE_ID:
+                self._machine(out, final=True)
+                if self._state == VALUE:
+                    # Outer string delimiters do not belong in the argument
+                    # value. Nested strings retain their quotes as raw text.
+                    if self._depth:
+                        self._consume_value_chars('"')
+                    self._quote = None if self._quote == "token" else "token"
+                    self._escaped = False
+                elif self._state == OUTSIDE:
+                    self._emit_outside(out, '"')
+            elif tid in TOOL_BOUNDARY_IDS:
                 self._machine(out, final=True)
                 self._apply_boundary(tid, msg)
                 if self._stopped:
@@ -325,6 +344,8 @@ class Gemma4ToolCallParser(IncrementalParser):
                         self._begin_param(key)
                         self._state = VALUE
                         self._depth = 0
+                        self._quote = None
+                        self._escaped = False
                         break
                     if ch == "}":
                         pre = self._pending[:i].strip()
@@ -350,8 +371,20 @@ class Gemma4ToolCallParser(IncrementalParser):
                 n = len(self._pending)
                 while i < n:
                     ch = self._pending[i]
-                    if ch == "{":
+                    if self._quote is not None:
+                        if self._quote == "text":
+                            if self._escaped:
+                                self._escaped = False
+                            elif ch == "\\":
+                                self._escaped = True
+                            elif ch == '"':
+                                self._quote = None
+                    elif ch == '"':
+                        self._quote = "text"
+                    elif ch in "{[":
                         self._depth += 1
+                    elif ch == "]":
+                        self._depth = max(0, self._depth - 1)
                     elif ch == "}":
                         if self._depth == 0:
                             self._consume_value_chars(self._pending[:i])
@@ -419,6 +452,8 @@ class Gemma4ToolCallParser(IncrementalParser):
         }
         self._param_index = 0
         self._depth = 0
+        self._quote = None
+        self._escaped = False
         self._state = HEAD
         self._skip_rest = False
         self._frag({
@@ -524,6 +559,7 @@ class Gemma4ToolCallStreamer(StreamerBase):
         for tag, tag_id in (
             (TOOL_OPEN, TOOL_OPEN_ID),
             (TOOL_CLOSE, TOOL_CLOSE_ID),
+            (QUOTE, QUOTE_ID),
             (CHANNEL_OPEN, CHANNEL_OPEN_ID),
             (CHANNEL_CLOSE, CHANNEL_CLOSE_ID),
         ):
@@ -634,33 +670,20 @@ class Gemma4ToolCallStreamer(StreamerBase):
 
 
 def _split_args(args_text: str) -> Dict[str, str]:
-    """Split 'key:value,key:{nested:{...}},...' at top level (brace-depth 0).
+    """Use the streaming grammar for raw tagged output as well.
 
-    Values stay raw strings (unquoted in the payload; quote tokens are
-    special=True, so no type information survives anyway).
+    Quote tags delimit strings at depth zero and are retained as ordinary
+    quotes inside nested list/object values. Values stay strings.
     """
-    parts: List[str] = []
-    depth = 0
-    current = ""
-    for ch in args_text:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        if ch == "," and depth == 0:
-            parts.append(current)
-            current = ""
-        else:
-            current += ch
-    if current:
-        parts.append(current)
-    arguments: Dict[str, str] = {}
-    for part in parts:
-        if ":" not in part:
-            continue
-        key, value = part.split(":", 1)
-        arguments[key.strip()] = value.strip()
-    return arguments
+    parser = Gemma4ToolCallParser()
+    parser.parse({}, "", [TOOL_OPEN_ID])
+    for index, part in enumerate(("call:args{" + args_text + "}").split(QUOTE)):
+        if index:
+            parser.parse({}, "", [QUOTE_ID])
+        if part:
+            parser.parse({}, part, [])
+    parser.parse({}, "", [TOOL_CLOSE_ID])
+    return json.loads(parser.completed_calls[0]["function"]["arguments"])
 
 
 def _parse_payload(payload: str) -> Optional[Dict[str, Any]]:
@@ -721,9 +744,10 @@ def parse_generation(
     literal text.
     """
     if CHANNEL_OPEN not in text and TOOL_OPEN not in text:
-        return "", text, None
+        return "", text.replace(QUOTE, '"'), None
     cleaned = text.replace(TURN_END, "").replace(EOS, "")
     reasoning, rest = _split_channels_text(cleaned)
+    reasoning = reasoning.replace(QUOTE, '"')
     calls: List[Dict[str, Any]] = []
     content_parts: List[str] = []
     pos = 0
@@ -745,7 +769,7 @@ def parse_generation(
         else:
             logger.debug("gemma4 malformed tool call payload: %r", payload[:80])
         pos = j + len(TOOL_CLOSE)
-    return reasoning, "".join(content_parts).strip(), calls or None
+    return reasoning, "".join(content_parts).replace(QUOTE, '"').strip(), calls or None
 
 
 if __name__ == "__main__":
