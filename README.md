@@ -17,7 +17,7 @@
 
 **OpenArc** is an inference engine for Intel devices. 
 
-Serve LLMs, VLMs, Whisper, Kokoro-TTS, Qwen-TTS, Qwen-ASR, Embedding and Reranker models over OpenAI compatible endpoints, powered by OpenVINO on your device. Local, private, open source AI. OpenArc enables you to host speech to text, text to speech and an LLM on the same server, at the same time. 
+Serve LLMs, VLMs, Whisper, Kokoro-TTS, Qwen-TTS, Qwen-ASR, embedding, reranker, and image generation models over OpenAI-compatible endpoints, powered by OpenVINO on your device. Local, private, open source AI. OpenArc enables you to host speech to text, text to speech and an LLM on the same server, at the same time. 
 
 OpenArc is a community-driven effort to make acceleration from OpenVINO easier to access, deploy and leverage for our usecases.
 
@@ -36,36 +36,42 @@ Thanks to everyone on Discord for their continued support!
 - [Docker](https://searchsavior.github.io/OpenArc/install/#docker)
 
 ## Features
-
-  - 
-  - Support for openvino genai `scheduler_config`
-  - NEW! Containerization with Docker #60 by @meatposes
-  - NEW! Speculative decoding support for LLMs #57 by @meatposes
-  - NEW! Streaming cancellation support for LLMs and VLMs
-  - Multi GPU Pipeline Paralell
-  - CPU offload/Hybrid device
+  - Fully async multi-engine, multi-task architecture
+  - Model concurrency: load and infer multiple models at once
+  - Speculative decoding support for LLMs | #57 by @meatposes
+  - Speculative decoding support for VLMs | #199 by @WizardlyBump17
+  - Streaming cancellation support for LLMs and VLMs
+  - Containerization with Docker | #60 by @meatposes, #138/140 by @telnetdoogie
+  - Multi-GPU pipeline parallel
+  - CPU offload & hybrid device (`HETERO:`)
   - NPU device support
-  - OpenAI compatible endpoints
+  - Support for `openvino_genai` `scheduler_config` | #156 by @droans
+  - OpenAI compatible endpoints:
       - `/v1/models`
       - `/v1/completions`: `llm` only
       - `/v1/chat/completions`
       - `/v1/audio/transcriptions`: `whisper`, `qwen3_asr`
-      - `/v1/audio/speech`: `kokoro` only       
-      - `/v1/embeddings`: `qwen3-embedding` #33 by @mwrothbe
-      - `/v1/rerank`: `qwen3-reranker` #39 by @mwrothbe
+      - `/v1/audio/speech`: `kokoro`, `qwen3_tts`       
+      - `/v1/embeddings`: `qwen3-embedding` | #33 by @mwrothbe
+        - `encoding_format`: `float` or `base64`; `dimensions` shortens output; real token usage; truncates to model limit (capped 8192); OpenAI batches padded by default | #204/205 by @meatposes
+      - `/v1/rerank`: `qwen3-reranker` | #39 by @mwrothbe
+      - `/v1/images/generations` | #198 by @atrebek07
   - `jinja` templating with `AutoTokenizers`
-  - OpenAI Compatible tool and reasoning parsing
-  - Fully async multi engine, multi task architecture
-  - Model concurrency: load and infer multiple models at once
+  - OpenAI-compatible tool and reasoning parsing
   - Automatic unload on inference failure
   - `llama-bench` style benchmarking for `llm` w/automatic sqlite database
   - metrics on every request
-    - ttft
-    - prefill_throughput
-    - decode_throughput
-    - decode_duration
-    - tpot
-    - load time
+    - `load_time`
+    - `ttft`
+    - `tpot`
+    - `prefill_throughput`
+    - `decode_throughput`
+    - `decode_duration`
+    - `input_token`
+    - `new_input_tokens`
+    - `prefix_cache_hit_tokens`
+    - `new_token`
+    - `total_token`
     - stream mode
   - More OpenVINO [examples](examples/)
   - OpenVINO implementation of [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)
