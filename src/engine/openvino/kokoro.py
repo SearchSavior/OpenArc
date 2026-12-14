@@ -475,21 +475,27 @@ class OV_Kokoro(KModel):
         """
         if not text or not text.strip():
             return []
-        if len(text.strip()) <= chunk_size:
-            return [text.strip()]
+        paragraphs = [p.strip() for p in re.split(r'\n\s*\n+|\n', text) if p.strip()]
+        if len(paragraphs) == 1 and len(paragraphs[0]) <= chunk_size:
+            return paragraphs
 
         # Paragraph breaks are hard boundaries; sentences within paragraphs.
-        segments: list[str] = []
-        for paragraph in re.split(r'\n\s*\n+|\n', text):
-            paragraph = paragraph.strip()
-            if not paragraph:
-                continue
+        # `None` marks the end of a paragraph and flushes the buffer so
+        # sentences from different paragraphs are never merged.
+        segments: list[str | None] = []
+        for paragraph in paragraphs:
             segments.extend(s for s in self._SENTENCE_RE.split(paragraph) if s.strip())
+            segments.append(None)
 
         chunks: list[str] = []
         current = ""
 
         for seg in segments:
+            if seg is None:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                continue
             if len(seg) > chunk_size:
                 # Oversized segment: flush buffer, then carve off heads until
                 # the remainder fits. The tail becomes the new buffer so it

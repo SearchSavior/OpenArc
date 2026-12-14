@@ -14,5 +14,7 @@ def test_add_help_links_runtime_configuration(width):
     assert result.exit_code == 0, result.output
     assert "--runtime-config" in result.output
     # Rich wraps long links in narrow terminals. Ignore presentation whitespace.
-    text = re.sub(r"\s+", "", result.output.replace("│", ""))
+    # Rich emits ANSI codes (e.g. dim per line) in CI, which split the wrapped URL.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    text = re.sub(r"\s+", "", plain.replace("│", ""))
     assert "https://searchsavior.github.io/OpenArc/configure/#runtime_config" in text
