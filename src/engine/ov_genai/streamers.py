@@ -1,8 +1,7 @@
 from typing import List, Optional, Union
-import openvino_genai
 import asyncio
 
-from openvino_genai import StreamerBase
+from src.engine.streaming import StreamerBase, StreamingStatus
 from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_GenConfig
 from src.engine.ov_genai.tool_parse import gemma4 as gemma4_tool_parse
 from src.engine.ov_genai.tool_parse import museglimmer as museglimmer_tool_parse
@@ -36,12 +35,12 @@ class ChunkStreamer(StreamerBase):
         else:
             self.text_queue.put_nowait(msg)
 
-    def write(self, token: Union[int, List[int]]) -> openvino_genai.StreamingStatus:
+    def write(self, token: Union[int, List[int]]) -> StreamingStatus:
         # Check for cancellation first
         if self._cancelled.is_set():
             # Signal completion to the queue so the consumer can exit
             self._enqueue(None)
-            return openvino_genai.StreamingStatus.CANCEL
+            return StreamingStatus.CANCEL
 
         # Normalize input to a list of ints
         if isinstance(token, list):
@@ -59,13 +58,13 @@ class ChunkStreamer(StreamerBase):
                 chunk = text[self.last_print_len:]
                 if chr(65533) in chunk:
                     self.since_last_emit -= 1
-                    return openvino_genai.StreamingStatus.RUNNING
+                    return StreamingStatus.RUNNING
                 if chunk:
                     self._enqueue(chunk)
                 self.last_print_len = len(text)
             self.since_last_emit = 0
 
-        return openvino_genai.StreamingStatus.RUNNING
+        return StreamingStatus.RUNNING
 
     def cancel(self) -> None:
         """Signal cancellation of the streaming generation."""

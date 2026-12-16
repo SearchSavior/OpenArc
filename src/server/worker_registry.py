@@ -11,6 +11,9 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from src.engine.ov_genai.llm import OVGenAI_LLM
 from src.engine.ov_genai.vlm import OVGenAI_VLM
+from src.engine.openvino.vlm.errors import VisionInputError
+from src.engine.openvino.vlm.engine import OV_VLM
+from src.server.utils.structured_output import ResponseFormatError
 from src.engine.ov_genai.whisper import OVGenAI_Whisper
 from src.engine.audio import AudioDecodeError
 from src.engine.openvino.kokoro import OV_Kokoro
@@ -72,6 +75,9 @@ class WorkerPacket:
         OVGenAI_DiffusionGenConfig,
     ]
     response: Optional[str] = None
+    # An engine-parsed assistant message ({"message": {...}, "finish_reason": ...}) from engines that bucket their
+    # own output (the openvino VLM engine); routes return it as is.
+    message: Optional[Dict[str, Any]] = None
     metrics: Optional[Dict[str, Any]] = None
     segments: Optional[List[Dict[str, Any]]] = None
     # A bad request (e.g. undecodable audio): fail this request, keep the model loaded.
@@ -171,17 +177,20 @@ class InferWorker:
         return packet
 
     @staticmethod
-    async def infer_vlm(packet: WorkerPacket, vlm_model: OVGenAI_VLM) -> WorkerPacket:
-        """Generate text from image for a single packet using the OVGenAI_VLM pipeline"""
+    async def infer_vlm(packet: WorkerPacket, vlm_model: Union[OVGenAI_VLM, OV_VLM]) -> WorkerPacket:
+        """Generate text from images/videos for a single packet (OVGenAI_VLM or the genai-free OV_VLM)."""
         metrics = None
         final_text = ""
 
         try:
             async for item in vlm_model.generate_type(packet.gen_config):
                 if isinstance(item, dict):
-                    if "chat_delta" in item and packet.stream_queue is not None:
-                        await packet.stream_queue.put(item)
-                    elif "chat_delta" not in item:
+                    if "chat_delta" in item:
+                        if packet.stream_queue is not None:
+                            await packet.stream_queue.put(item)
+                    elif "message" in item:
+                        packet.message = item
+                    else:
                         metrics = item
                 else:
                     if packet.gen_config.stream:
@@ -197,6 +206,12 @@ class InferWorker:
                 if metrics is not None:
                     await packet.stream_queue.put({"metrics": metrics})
                 await packet.stream_queue.put(None)
+        except (VisionInputError, ResponseFormatError) as e:
+            # Bad request (media/prompt mismatch, unsupported response_format): reject it, keep the model loaded.
+            logger.warning(f"VLM request rejected: {e}")
+            packet.request_error = e
+            if packet.gen_config.stream:
+                await _signal_stream_error(packet, e)
         except Exception as e:
             logger.error("VLM inference failed!", exc_info=True)
             _mark_inference_error(packet, e)
@@ -470,7 +485,7 @@ class QueueWorker:
             model_queue.task_done()
 
     @staticmethod
-    async def queue_worker_vlm(model_name: str, model_queue: asyncio.Queue, vlm_model: OVGenAI_VLM, registry: ModelRegistry):
+    async def queue_worker_vlm(model_name: str, model_queue: asyncio.Queue, vlm_model: Union[OVGenAI_VLM, OV_VLM], registry: ModelRegistry):
         """Image model inference worker that processes packets from queue"""
         logger.info(f"[VLM Worker: {model_name}] Started, waiting for packets...")
         while True:
@@ -707,7 +722,7 @@ class WorkerRegistry:
                     task = asyncio.create_task(QueueWorker.queue_worker_llm(record.model_name, q, instance, self._model_registry))
                     self._model_tasks_llm[record.model_name] = task
 
-            elif mt == ModelType.VLM and isinstance(instance, OVGenAI_VLM):
+            elif mt == ModelType.VLM and isinstance(instance, (OVGenAI_VLM, OV_VLM)):
                 if record.model_name not in self._model_queues_vlm:
                     q: asyncio.Queue = asyncio.Queue()
                     self._model_queues_vlm[record.model_name] = q
@@ -911,7 +926,10 @@ class WorkerRegistry:
         q = self._get_model_queue(model_name)
         await q.put(packet)
         completed = await result_future
-        return {"text": completed.response or "", "metrics": completed.metrics or {}}
+        out = {"text": completed.response or "", "metrics": completed.metrics or {}}
+        if completed.message is not None:
+            out["message"] = completed.message
+        return out
 
     async def stream_generate(self, model_name: str, gen_config: OVGenAI_GenConfig) -> AsyncIterator[Union[str, Dict[str, Any]]]:
         """Generate text with streaming."""

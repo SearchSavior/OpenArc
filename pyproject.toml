@@ -16,25 +16,33 @@ dependencies = [
     "huggingface-hub[cli]>=0.33.4",
     "ipykernel>=7.0.1",
     "ipywidgets>=8.1.7",
+    "jinja2>=3.1",
     "kokoro>=0.9.4",
     "librosa>=0.11.0",
     "misaki[en]>=0.9.4",
     "openai>=2.2.0",
     "openai-agents>=0.4.2",
-    "openvino-genai>=2026.3.1",
-    "optimum[openvino]>=2.2.0",
+    "openvino>=2027.0.0.dev20261215",
+    "openvino-genai>=2027.0.0.0.dev20261215",
+    "openvino-tokenizers>=2027.0.0.0.dev20261215",
+    "optimum-intel[openvino]",
+    "pillow>=11",
     "pip>=25.2",
     "pybind11>=3.0.4",
     "pydantic>=2.11.7",
     "pynput>=1.8.1",
     "pyyaml>=6.0.2",
     "rich-click>=1.8.9",
+    "scipy>=1.17",
     "smolagents>=1.22.0",
     "sounddevice>=0.5.2",
     "soundfile>=0.13.1",
+    "tokenizers>=0.23",
     "torch>=2.11.0",
     "torchvision>=0.26.0",
+    "transformers>=5.27.1",
     "uvicorn>=0.35.0",
+    "xgrammar>=0.2.9",
     "zensical>=0.0.31",
 ]
 
@@ -57,13 +65,26 @@ openarc = "src.cli:cli"
 
 [tool.uv]
 package = true
+prerelease = "if-necessary-or-explicit"
+# optimum-intel caps transformers <5.16 and huggingface-hub <2.0; qwen4/qwen4_moe need transformers >=5.25 (hub >=2.4).
+override-dependencies = ["transformers>=5.27.1", "huggingface-hub>=2.4.0"]
 
 [[tool.uv.index]]
 name = "pytorch-cpu" 
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
+[[tool.uv.index]]
+# Paged attention for qwen4 (PagedSparseAttention / PagedQSAIndexer) is only in the 2027.0 nightlies.
+name = "openvino-nightly"
+url = "https://storage.openvinotoolkit.org/simple/wheels/nightly"
+explicit = true
+
 [tool.uv.sources]
+openvino = { index = "openvino-nightly" }
+openvino-genai = { index = "openvino-nightly" }
+openvino-tokenizers = { index = "openvino-nightly" }
+optimum-intel = { git = "https://github.com/huggingface/optimum-intel.git", branch = "main" }
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 

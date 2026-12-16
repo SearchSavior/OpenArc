@@ -111,6 +111,55 @@ openarc add \
   --max-tokens 1024
 ```
 
+#### VLM without OpenVINO GenAI (`--engine openvino`)
+
+`--engine openvino --model-type vlm` loads a vision-language model on OpenArc's own runtime instead of
+`openvino_genai.VLMPipeline`. It runs the optimum-intel export directly:
+
+- The model's Hugging Face processor does the preprocessing on CPU.
+- The vision IRs and a paged-attention language model run on the device.
+- Requests carrying `input_ids` are used exactly as given.
+
+Supported `model_type`s (from the export's `config.json`):
+
+| Family | model_type | Images | Videos |
+| --- | --- | --- | --- |
+| Qwen3-VL | `qwen3_vl` | yes | yes |
+| Qwen3.5 | `qwen3_5`, `qwen3_5_moe` | yes | yes |
+| Qwen4 | `qwen4`, `qwen4_exp`, `qwen4_moe` | yes | yes |
+| Gemma 4 | `gemma4`, `gemma4_unified` | yes | yes |
+| Muse Glimmer | `muse_glimmer` | yes | yes |
+| LFM3-VL / LFM3-Omni | `lfm3_vl`, `lfm3_omni` | yes | yes (Omni: no audio in or out) |
+| MiniCPM-V 2.6 / MiniCPM-o 2.6 | `minicpmv`, `minicpmo` | yes | no |
+| MiniCPM-V 4.5 | `minicpmv` (version 4.5) | yes | yes (frames grouped six at a time) |
+| MiniCPM-V 4.6 / MiniCPM-OCR / MiniCPM-V 4.7 | `minicpmv4_6`, `minicpm_ocr`, `minicpmv4_7` | yes | yes, when the checkpoint has a video token |
+
+```
+openarc add \
+  --model-name qwen35-08b-ov \
+  --model-path /mnt/models/Qwen3.5-0.8B-int8-asym-ov \
+  --engine openvino \
+  --model-type vlm \
+  --device GPU \
+  --tool-call-parser qwen35
+```
+
+- `--runtime-config` properties apply to every IR, for example `{"KV_CACHE_PRECISION": "u8"}`.
+- Scheduler settings: `max_num_batched_tokens` sets the prefill chunk size, and `num_kv_blocks` caps the paged KV cache.
+- The cache starts small and grows on demand.
+
+A video is sent as already-sampled frames:
+
+```json
+{"type": "video", "video": ["data:image/jpeg;base64,...", "data:image/jpeg;base64,..."], "fps": 2.0}
+```
+
+Not supported on this engine yet:
+
+- `response_format` with `json_object` / `json_schema` (rejected with HTTP 400)
+- speculative decoding (a draft model is ignored)
+- prefix caching
+
 ### Kokoro
 
 OpenArc supports kokoro! Support in openvino has improved since I first implemented this model, so its possible we should look into review.

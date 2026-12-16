@@ -34,7 +34,7 @@ import logging
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from openvino_genai import IncrementalParser, StreamerBase, StreamingStatus
+from src.engine.streaming import IncrementalParser, StreamerBase, StreamingStatus
 
 logger = logging.getLogger(__name__)
 
