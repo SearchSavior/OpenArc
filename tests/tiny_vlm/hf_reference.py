@@ -66,7 +66,9 @@ def replace_ids(batch, req, config):
 
 
 def replace_features(batch, ours):
-    """Swap in OpenArc's tensors where the processor made the same tensor (same key, same shape)."""
+    """Swap in OpenArc's tensors where the processor made the same tensor (same key, same shape). OpenArc follows the
+    latest transformers' layout; an older export venv may batch the same values differently (Gemma 4 videos:
+    ``[videos, frames, ...]`` in 5.15, ``[frames, ...]`` in 5.27), which is reshaped when only the layout differs."""
     replaced = []
     for key, value in ours.items():
         theirs = batch.get(key)
@@ -74,7 +76,9 @@ def replace_features(batch, ours):
             continue
         mine = torch.from_numpy(np.ascontiguousarray(value))
         if tuple(mine.shape) != tuple(theirs.shape):
-            raise SystemExit(f"{key}: OpenArc shape {tuple(mine.shape)}, processor {tuple(theirs.shape)}")
+            if mine.numel() != theirs.numel() or tuple(mine.shape[-2:]) != tuple(theirs.shape[-2:]):
+                raise SystemExit(f"{key}: OpenArc shape {tuple(mine.shape)}, processor {tuple(theirs.shape)}")
+            mine = mine.reshape(theirs.shape)
         batch[key] = mine.to(theirs.dtype)
         replaced.append(key)
     return replaced

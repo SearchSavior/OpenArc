@@ -46,6 +46,7 @@ TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
 class TinyModel:
     model_type: str
     repo_id: str
+    revision: str  # pinned Hub commit: the HF parity tests and the hub golden snapshot hold to these files
     transformers: str
     trust_remote_code: bool = False
 
@@ -54,22 +55,22 @@ class TinyModel:
 TINY_MODELS: dict[str, TinyModel] = {
     m.model_type: m
     for m in (
-        TinyModel("qwen3_vl", "optimum-intel-internal-testing/tiny-random-qwen3-vl", "5.15.1"),
-        TinyModel("qwen3_5", "optimum-intel-internal-testing/tiny-random-qwen3.5", "5.15.1"),
-        TinyModel("qwen3_5_moe", "optimum-intel-internal-testing/tiny-random-qwen3.5-moe", "5.15.1"),
-        TinyModel("qwen4", "optimum-intel-internal-testing/tiny-random-qwen4", "5.27.1"),
-        TinyModel("qwen4_exp", "optimum-intel-internal-testing/tiny-random-qwen38-flash-next", "5.27.1"),
-        TinyModel("qwen4_moe", "optimum-intel-internal-testing/tiny-random-qwen4-moe", "5.27.1"),
-        TinyModel("gemma4", "optimum-intel-internal-testing/tiny-random-gemma4", "5.15.1"),
-        TinyModel("muse_glimmer", "optimum-intel-internal-testing/tiny-random-muse-glimmer", "5.15.1"),
-        TinyModel("minicpmv4_6", "optimum-intel-internal-testing/tiny-random-minicpm-v-4_6", "5.15.1"),
-        TinyModel("minicpmv4_7", "optimum-intel-internal-testing/tiny-random-minicpmv47", "5.23.0"),
-        TinyModel("minicpm_ocr", "optimum-intel-internal-testing/tiny-random-minicpm-ocr", "5.23.0"),
-        TinyModel("minicpmv", "optimum-intel-internal-testing/tiny-random-minicpmv-2_6", "4.57.6", True),
-        TinyModel("minicpmv4_5", "tiny-random/minicpm-v-4_5", "4.57.6", True),
-        TinyModel("minicpmo", "optimum-intel-internal-testing/tiny-random-MiniCPM-o-2_6", "4.51.3", True),
-        TinyModel("lfm3_vl", "optimum-intel-internal-testing/tiny-random-lfm3-vl", "5.20.0", True),
-        TinyModel("lfm3_omni", "optimum-intel-internal-testing/tiny-random-lfm3-omni", "5.20.0", True),
+        TinyModel("qwen3_vl", "optimum-intel-internal-testing/tiny-random-qwen3-vl", "098dceb06fabbdbc1d4b9cecaf9aa4ee403d6bbb", "5.15.1"),
+        TinyModel("qwen3_5", "optimum-intel-internal-testing/tiny-random-qwen3.5", "aa8ac4a953c6081e0afaa34bd95cefd9c852ddbf", "5.15.1"),
+        TinyModel("qwen3_5_moe", "optimum-intel-internal-testing/tiny-random-qwen3.5-moe", "3061bafacf5a42fc57e620dc54ab19fae19ad594", "5.15.1"),
+        TinyModel("qwen4", "optimum-intel-internal-testing/tiny-random-qwen4", "6871505320374fa073067c7f1dfee58bf1107af4", "5.27.1"),
+        TinyModel("qwen4_exp", "optimum-intel-internal-testing/tiny-random-qwen38-flash-next", "b22804341534ca4f1f5e773c470f5f5bd6790a31", "5.27.1"),
+        TinyModel("qwen4_moe", "optimum-intel-internal-testing/tiny-random-qwen4-moe", "702926437696b39324e4b955cd6159c94c2ad5c7", "5.27.1"),
+        TinyModel("gemma4", "optimum-intel-internal-testing/tiny-random-gemma4", "422d12880b72b92b1547ac7ce2e1a4865f6bec6c", "5.15.1"),
+        TinyModel("muse_glimmer", "optimum-intel-internal-testing/tiny-random-muse-glimmer", "cb70af191bbbf704a47b7d24dd5287d97dd60103", "5.15.1"),
+        TinyModel("minicpmv4_6", "optimum-intel-internal-testing/tiny-random-minicpm-v-4_6", "b450308c00e1c10b14d788e77566bb2262b0e902", "5.15.1"),
+        TinyModel("minicpmv4_7", "optimum-intel-internal-testing/tiny-random-minicpmv47", "fe694eb87bfce475016e67dad456eb3c5f4cb56b", "5.23.0"),
+        TinyModel("minicpm_ocr", "optimum-intel-internal-testing/tiny-random-minicpm-ocr", "8eb49f0024627d684ea84526c5676d057fd875ea", "5.23.0"),
+        TinyModel("minicpmv", "optimum-intel-internal-testing/tiny-random-minicpmv-2_6", "22c06a2898594451d6532d154b131503d8089a2a", "4.57.6", True),
+        TinyModel("minicpmv4_5", "tiny-random/minicpm-v-4_5", "33b2bbb8bfaad05f746cfb975d8431697e49fd86", "4.57.6", True),
+        TinyModel("minicpmo", "optimum-intel-internal-testing/tiny-random-MiniCPM-o-2_6", "696346042324a37f82583dd7c38a5342d27a4c23", "4.51.3", True),
+        TinyModel("lfm3_vl", "optimum-intel-internal-testing/tiny-random-lfm3-vl", "f85d8efa6acad95eccc08cffd67775c4fb8e0fc8", "5.20.0", True),
+        TinyModel("lfm3_omni", "optimum-intel-internal-testing/tiny-random-lfm3-omni", "3f676311194543d9d150df336f038369c1bf5283", "5.20.0", True),
     )
 }
 
@@ -130,7 +131,7 @@ def build(model: TinyModel, root: Path, force: bool = False) -> Path:
         return ov_dir
     venv = ensure_venv(root, model.transformers)
     if not (hf_dir / "config.json").exists():
-        _run([str(venv / "bin" / "hf"), "download", model.repo_id, "--local-dir", str(hf_dir)])
+        _run([str(venv / "bin" / "hf"), "download", model.repo_id, "--revision", model.revision, "--local-dir", str(hf_dir)])
     if ov_dir.exists():
         shutil.rmtree(ov_dir)
     cmd = [

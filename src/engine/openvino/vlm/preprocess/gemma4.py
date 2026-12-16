@@ -140,11 +140,10 @@ class Gemma4Preprocessor(Preprocessor):
                 frames.append(len(video))
                 stamps = [f"{int(s // 60):02d}:{int(s % 60):02d}" for s in video.timestamps]
                 expansions.append(" ".join(f"{t} {self.boi}{self.video_token * n}{self.eoi}" for t in stamps))
-            # [videos, frames, max_patches, ...] like the HF video processor (one shape when the frame counts agree).
-            same = len({v.shape for v in values}) == 1
+            # Every frame of every video along axis 0 ([frames, max_patches, ...]), as the HF video processor returns them.
             features.update(
-                pixel_values_videos=np.stack(values) if same else np.concatenate(values),
-                video_position_ids=np.stack(positions) if same else np.concatenate(positions),
+                pixel_values_videos=np.concatenate(values),
+                video_position_ids=np.concatenate(positions),
                 num_frames_per_video=frames,
                 num_soft_tokens_per_video=soft,
             )

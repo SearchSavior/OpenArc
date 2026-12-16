@@ -114,11 +114,21 @@ openarc add \
 #### VLM without OpenVINO GenAI (`--engine openvino`)
 
 `--engine openvino --model-type vlm` loads a vision-language model on OpenArc's own runtime instead of
-`openvino_genai.VLMPipeline`. It runs the optimum-intel export directly:
+`openvino_genai.VLMPipeline`. It runs the optimum-intel export directly, and needs neither OpenVINO GenAI nor
+transformers at runtime:
 
-- The model's Hugging Face processor does the preprocessing on CPU.
-- The vision IRs and a paged-attention language model run on the device.
-- Requests carrying `input_ids` are used exactly as given.
+- **Preprocessing (CPU)** reads only the export's JSON files: `tokenizer.json` through the Hugging Face `tokenizers`
+  library, the chat template through jinja2, and the image / video processor configs. Each architecture expands its
+  media placeholders and computes pixels itself (numpy + PIL). Control tokens written inside message text, such as
+  `<tool_call>` or `<|image_pad|>`, are encoded as plain text. Only the template's own tokens keep their ids.
+- **Inference (device)** runs the vision IRs and a paged-attention language model. The runtime never sees grids, crops or
+  placeholder tokens: it runs the encoder jobs it is given and writes their rows into the prompt.
+- **Output parsing** splits generated token ids into `reasoning_content`, `content` and `tool_calls`. It does this
+  only at the model's registered boundary tokens (`<think>`, `<tool_call>`, Gemma 4 channels, Muse Glimmer message
+  headers...), never by searching the text. The model type selects the format, so `--tool-call-parser` is ignored.
+  Tool calls are streamed whole, one delta per call, once the call's closing token arrives. A call cut off by
+  `max_tokens` comes back as content.
+- Requests carrying `input_ids` are used exactly as given (text only: media need messages).
 
 Supported `model_type`s (from the export's `config.json`):
 
@@ -140,8 +150,7 @@ openarc add \
   --model-path /mnt/models/Qwen3.5-0.8B-int8-asym-ov \
   --engine openvino \
   --model-type vlm \
-  --device GPU \
-  --tool-call-parser qwen35
+  --device GPU
 ```
 
 - `--runtime-config` properties apply to every IR, for example `{"KV_CACHE_PRECISION": "u8"}`.
@@ -154,11 +163,19 @@ A video is sent as already-sampled frames:
 {"type": "video", "video": ["data:image/jpeg;base64,...", "data:image/jpeg;base64,..."], "fps": 2.0}
 ```
 
+`fps` is the rate the frames were sampled at; it sets the timestamps the prompt carries (default 24, as in
+transformers). `frames_indices` (the frames' positions in the source video) is optional.
+
 Not supported on this engine yet:
 
 - `response_format` with `json_object` / `json_schema` (rejected with HTTP 400)
 - speculative decoding (a draft model is ignored)
 - prefix caching
+
+Tests: `tests/unit/test_openvino_vlm_hub_*` check preprocessing and output parsing on each supported checkpoint's
+Hub JSON files (no weights, transformers or OpenVINO). `tests/integration/test_openvino_vlm_hf_processor_integration.py`
+holds the prompt text, token ids and pixels to the latest transformers processors. `tests/tiny_vlm` runs tiny exports
+end to end on CPU against the Hugging Face torch models.
 
 ### Kokoro
 
