@@ -11,12 +11,11 @@ two rewrites the OpenVINO GenAI continuous-batching pipeline applies (``prepare_
 2. A ``Gather`` of ``sampled_tokens_indices`` in front of the LM head (``apply_gather_before_matmul_transformation``),
    so a prefill only computes the logits of the tokens that are sampled.
 
-The cache inputs are laid out, sized and reserved the way GenAI's cache managers do it (``kv_cache``): block caches
-paged on dim 0 (32 tokens a block on CPU, 16 on GPU, 256 with XAttention), linear-attention tables one row per
-sequence. Each linear-attention paging group (inputs ``<prefix>block_indices``, ``<prefix>block_indices_begins``,
-``<prefix>past_lens``, ``<prefix>cache_interval``; discovered the way GenAI's ``ModelRunner`` does, from the
-``block_indices_begins`` suffix) reads and writes the sequence's row, with ``cache_interval`` 0 (no intermediate
-snapshots).
+The cache (``kv_cache``) is read off the compiled model and reserved once, for ``max_model_len`` tokens: block caches
+paged on dim 0, linear-attention tables one row for the sequence. Each linear-attention paging group (inputs
+``<prefix>block_indices``, ``<prefix>block_indices_begins``, ``<prefix>past_lens``, ``<prefix>cache_interval``,
+found by the ``block_indices_begins`` suffix) reads and writes the sequence's row, with ``cache_interval`` 0 (no
+intermediate snapshots).
 
 This runtime drives one sequence at a time. Inputs are bound by any of a port's tensor names: the transformation
 can leave a generated name first (lfm3's ``position_ids`` port is listed as ``309``).
@@ -33,15 +32,15 @@ import numpy as np
 import openvino as ov
 from openvino import opset13 as ops
 
+from src.engine.openvino.vlm.errors import ContextLengthError
 from src.engine.openvino.vlm.kv_cache import (
     BLOCK_CACHE_RE,
     LA_TABLE_RE,
-    CacheBudget,
     CacheLayout,
+    DeviceMemory,
     PagedCache,
-    cpu_available_memory,
-    gpu_available_memory,
-    plan_kv_blocks,
+    device_memory,
+    plan_reservation,
 )
 
 logger = logging.getLogger(__name__)
@@ -152,10 +151,9 @@ class PagedLanguageModel:
     ``forward`` appends ``T`` new tokens after ``past_len`` cached ones and returns the logits of the last
     ``num_sampled`` of them. ``past_len=0`` starts a new sequence in the same cache.
 
-    :param budget: The KV cache reservation (``kv_cache.plan_kv_blocks``): fixed blocks reserved now, or a dynamic
-        cache sized per request with ``reserve`` and freed with ``clear``.
-    :param available_memory: Bytes the device can give the caches, given the number of cache tensors; defaults to
-        GenAI's measure for the device (tests pass their own).
+    :param max_model_len: Tokens the cache is reserved for, at load (``kv_cache.plan_reservation``).
+    :param fit_to_memory: Reserve for fewer tokens when ``max_model_len`` does not fit (``"auto"``).
+    :param memory: What the device can give the cache; measured after compilation by default (tests pass their own).
     """
 
     def __init__(
@@ -164,8 +162,9 @@ class PagedLanguageModel:
         core: ov.Core,
         device: str = "CPU",
         properties: Optional[Mapping] = None,
-        budget: CacheBudget = CacheBudget(),
-        available_memory: Optional[Callable[[int], int]] = None,
+        max_model_len: int = 4096,
+        fit_to_memory: bool = False,
+        memory: Optional[Callable[[], DeviceMemory]] = None,
     ):
         prepare_model_for_paged_attention(model)
         self.compiled = core.compile_model(model, device, dict(properties or {}))
@@ -173,7 +172,6 @@ class PagedLanguageModel:
         devices = list(self.compiled.get_property("EXECUTION_DEVICES"))
         self.is_gpu = bool(devices) and all("GPU" in d for d in devices)
         context = self.compiled.get_context() if self.is_gpu else None
-        self.budget = budget
 
         self.input_names: set[str] = set()
         self._ports: Dict[str, ov.Output] = {}
@@ -198,23 +196,15 @@ class PagedLanguageModel:
             if named:
                 self.extra_input_names.add(named[0])
 
-        self.layout = CacheLayout.from_ports(list(self.compiled.inputs), self.is_gpu)
+        self.layout = CacheLayout.from_ports(list(self.compiled.inputs))
         self.block_size = self.layout.block_size
-        if available_memory is None:
-            if self.is_gpu:
-                execution_device = devices[0]
-                available_memory = lambda tensors: gpu_available_memory(core, execution_device, tensors)  # noqa: E731
-            else:
-                available_memory = lambda tensors: cpu_available_memory()  # noqa: E731
-        tensors = self.layout.num_cache_tensors
-        fixed_blocks = plan_kv_blocks(self.layout, budget, available_memory(tensors)) if budget.fixed else None
-        # GenAI caps dynamic growth by free memory on GPU only.
-        spare = (lambda: available_memory(tensors)) if self.is_gpu and fixed_blocks is None else None
-        self.cache = PagedCache(self.layout, self.request, context, fixed_blocks, spare)
-        if fixed_blocks is not None:
-            logger.info(
-                "Reserved %d KV blocks of %d tokens (%d bytes)", fixed_blocks, self.block_size, self.cache.allocated_bytes
-            )
+        probe = memory or (lambda: device_memory(core, devices[0] if devices else device))
+        self.max_model_len = plan_reservation(self.layout, max_model_len, probe(), fit_to_memory)
+        self.cache = PagedCache(self.layout, self.request, self.max_model_len, context)
+        logger.info(
+            "Reserved the cache for max_model_len=%d: %d blocks of %d tokens, %d bytes",
+            self.max_model_len, self.cache.num_blocks, self.block_size, self.cache.allocated_bytes,
+        )
 
         self._buffers: Dict[str, np.ndarray] = {}
         logits = next(o for o in self.compiled.outputs if "logits" in o.get_names())
@@ -223,19 +213,9 @@ class PagedLanguageModel:
         position_port = self._ports.get("position_ids")
         self.position_rank = position_port.get_partial_shape().rank.get_length() if position_port is not None else 0
 
-    # --------------------------------------------------------------------------------------------- caches
     @property
     def num_blocks(self) -> int:
         return self.cache.num_blocks
-
-    def reserve(self, tokens: int) -> None:
-        """Room for a request of ``tokens`` cached tokens, in one allocation (no-op for a fixed reservation that
-        holds it; ``CacheCapacityError`` if it does not)."""
-        self.cache.reserve(tokens)
-
-    def clear(self) -> None:
-        """Free a dynamic cache between requests (a fixed reservation stays)."""
-        self.cache.clear()
 
     # --------------------------------------------------------------------------------------------- inputs
     def _set(self, name: str, value: np.ndarray) -> None:
@@ -259,7 +239,8 @@ class PagedLanguageModel:
         if tokens == 0:
             raise ValueError("forward() needs at least one token")
         total = past_len + tokens
-        self.cache.grow_for(total)
+        if total > self.max_model_len:
+            raise ContextLengthError(f"{total} tokens exceed max_model_len={self.max_model_len}")
         num_blocks = math.ceil(total / self.block_size)
 
         self._set("inputs_embeds", np.ascontiguousarray(step.inputs_embeds, dtype=np.float32))

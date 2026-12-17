@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from src.engine.ov_genai.llm import OVGenAI_LLM
 from src.engine.ov_genai.vlm import OVGenAI_VLM
-from src.engine.openvino.vlm.errors import VisionInputError
+from src.engine.openvino.vlm.errors import ContextLengthError, VisionInputError
 from src.engine.openvino.vlm.engine import OV_VLM
 from src.server.utils.structured_output import ResponseFormatError
 from src.engine.ov_genai.whisper import OVGenAI_Whisper
@@ -206,8 +206,9 @@ class InferWorker:
                 if metrics is not None:
                     await packet.stream_queue.put({"metrics": metrics})
                 await packet.stream_queue.put(None)
-        except (VisionInputError, ResponseFormatError) as e:
-            # Bad request (media/prompt mismatch, unsupported response_format): reject it, keep the model loaded.
+        except (VisionInputError, ContextLengthError, ResponseFormatError) as e:
+            # Bad request (media/prompt mismatch, prompt past max_model_len, unsupported response_format): reject
+            # it, keep the model loaded.
             logger.warning(f"VLM request rejected: {e}")
             packet.request_error = e
             if packet.gen_config.stream:

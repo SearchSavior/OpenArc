@@ -1,31 +1,18 @@
-"""Paged cache layout, memory reservation and allocation for one sequence.
+"""The paged cache of one sequence: its layout, its length limit, and the one reservation made at load.
 
-Follows OpenVINO GenAI's ``CacheOrchestrator`` / ``KVCacheManager`` / ``LinearAttentionCacheManager`` with one
-sequence and no prefix caching:
-
-* Layout (``CacheLayout.from_ports``): ``*cache.N`` inputs (``key_cache``, ``value_cache``, the QSA
-  ``index_key_cache`` / ``index_block_rope_cache`` / ``block_index_keys_cache``) are paged by block on dim 0;
-  ``*_table.N`` inputs (``conv_state_table``, ``gated_delta_state_table``) hold one row per sequence. One block or
-  row costs the bytes of the port's shape without dim 0, at the compiled element type (a quantized CPU cache packs
-  its scales into the shape: a u8 key cache is ``[?, heads, 32 + 8, head_dim]``).
-* Block size: 32 tokens on CPU, 16 on GPU, 256 when the GPU plugin picked XAttention (read off the value cache's
-  dim 2, as GenAI does). ``value_cache`` and ``index_key_cache`` must hold exactly that many tokens per block.
-* Reservation (``plan_kv_blocks``, GenAI ``normalize_block_counts``):
-
-  - ``num_kv_blocks`` > 0: that many blocks, reserved at load. They and the linear-attention row must fit in the
-    device's available memory.
-  - else ``cache_size`` > 0 (GiB): the budget must fit in available memory; the linear-attention row is taken out
-    of it and the rest is whole KV blocks, reserved at load.
-  - neither: dynamic. Each request reserves ``min(2 * prompt, prompt + max_new_tokens)`` tokens in one allocation,
-    the cache grows ``GROWTH_TOKENS`` at a time beyond that (on GPU, only as far as free memory allows), and it is
-    freed when the request ends.
-
-  A fixed reservation never grows: a sequence that does not fit fails with ``CacheCapacityError``.
-* Growth keeps the cached blocks: dim 0 is outermost, so the old cache is the byte prefix of the new one and is
-  copied as raw bytes (an ROI copy cannot address a u4 cache whose last dimension is not byte aligned).
-
-Available memory is GenAI's: ``MemTotal`` on CPU; on GPU, total device memory minus 1.1 x the memory the plugin
-reports in use, capped at ``device_max_alloc_mem_size`` per cache tensor.
+* Layout (``CacheLayout.from_ports``), read off the compiled model: ``*cache.N`` inputs (``key_cache``,
+  ``value_cache``, the QSA ``index_key_cache`` / ``index_block_rope_cache`` / ``block_index_keys_cache``) are paged
+  by block on dim 0; ``*_table.N`` inputs (``conv_state_table``, ``gated_delta_state_table``) hold the sequence's
+  linear-attention state in one row. A block or row costs the bytes of the port's shape without dim 0 at the
+  compiled element type (a quantized CPU cache packs its scales into that shape). The tokens per block are the
+  plugin's choice, read off the value cache's dim 2.
+* Length (``max_model_len``, vLLM's semantics): prompt + generated tokens. By default the model's own limit from its
+  config (``derive_max_model_len``); a larger value is refused. ``"auto"`` / ``-1`` takes the model's limit, or the
+  longest that fits in free memory.
+* Reservation (``plan_reservation``): the blocks for ``max_model_len`` tokens and the linear-attention row are
+  allocated once, at load, and kept until unload; a reservation larger than the device's free memory fails the load
+  with the length that would fit. Requests never allocate: one whose prompt does not fit is refused, and its
+  generation is capped at what is left (``generation_limit``).
 """
 
 from __future__ import annotations
@@ -34,36 +21,124 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import openvino as ov
 
-CPU_BLOCK_SIZE = 32
-GPU_BLOCK_SIZE = 16
-GPU_XATTENTION_BLOCK_SIZE = 256
+from src.engine.openvino.vlm.errors import ContextLengthError
+
 GIB = 1024**3
-#: Tokens the dynamic cache grows by once a request outgrows its reservation (GenAI ``m_cache_growth_num_tokens``).
-GROWTH_TOKENS = 256
-#: A request reserves this many times its prompt, at most prompt + max_new_tokens (GenAI ``m_kv_blocks_initial_multiplier``).
-INITIAL_MULTIPLIER = 2
-#: GenAI over-counts the memory the GPU plugin reports in use by this factor (pools, kernels).
-GPU_USED_MEMORY_THRESHOLD = 1.1
+AUTO = -1  # ``max_model_len`` "auto": the model's limit, or the longest that fits in memory
 
 BLOCK_CACHE_RE = re.compile(r".*cache\.\d+$")
 LA_TABLE_RE = re.compile(r".*_table\.\d+$")
-#: Block caches whose dim 2 is the token axis of a block.
+#: Block caches whose dim 2 is the token axis of a block (the key cache's can carry packed scales or be transposed).
 TOKEN_AXIS_CACHES = ("value_cache.", "index_key_cache.")
 
+#: Config keys that bound the sequence length; the smallest present wins (vLLM ``_get_and_verify_max_len``).
+LENGTH_KEYS = (
+    "max_position_embeddings",
+    "n_positions",
+    "max_seq_len",
+    "seq_length",
+    "model_max_length",
+    "max_target_positions",
+    "max_sequence_length",
+    "max_seq_length",
+    "seq_len",
+)
+#: Sections holding a multimodal model's language-model config.
+TEXT_SECTIONS = ("text_config", "llm_config", "language_config")
+#: RoPE scaling types whose ``factor`` does not extend the configured length (it already is the extended one).
+UNSCALED_ROPE_TYPES = frozenset({"su", "longrope", "llama3", "yarn", "deepseek_yarn", "deepseek_llama_scaling"})
+DEFAULT_MAX_MODEL_LEN = 2048  # a config that bounds nothing
+_SUFFIXES = {"k": 10**3, "m": 10**6, "g": 10**9, "t": 10**12, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
 
-class CacheBudgetError(ValueError):
-    """The requested reservation cannot be made (larger than the device's memory, or smaller than one block)."""
+
+class CacheMemoryError(RuntimeError):
+    """The cache for ``max_model_len`` tokens does not fit in the device's free memory."""
 
 
-class CacheCapacityError(RuntimeError):
-    """A sequence needs more cached tokens than the fixed reservation holds."""
+# ------------------------------------------------------------------------------------------------- max_model_len
+def parse_max_model_len(value: Union[int, str, None]) -> Optional[int]:
+    """``None`` (the model's limit), a positive int, ``"32k"`` (decimal) / ``"32K"`` (binary) suffixes, or
+    ``"auto"`` / ``-1`` (``AUTO``)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"max_model_len must be a token count, got {value!r}")
+    if isinstance(value, int):
+        number = value
+    else:
+        text = str(value).strip()
+        if text.lower() == "auto":
+            return AUTO
+        multiplier = _SUFFIXES.get(text[-1:]) if text else None
+        try:
+            if multiplier is None:
+                number = int(text)
+            elif text[-1].isupper():
+                number = int(text[:-1]) * multiplier
+            else:
+                number = int(float(text[:-1]) * multiplier)
+        except ValueError:
+            raise ValueError(f"max_model_len {value!r} is not a token count ('32768', '32k', '1M' or 'auto')") from None
+    if number == AUTO:
+        return AUTO
+    if number <= 0:
+        raise ValueError(f"max_model_len must be positive (or 'auto' / -1), got {value!r}")
+    return number
 
 
+def text_config(config: Mapping[str, Any]) -> Mapping[str, Any]:
+    return next((config[s] for s in TEXT_SECTIONS if isinstance(config.get(s), Mapping)), config)
+
+
+def _rope_factor(config: Mapping[str, Any]) -> float:
+    rope = config.get("rope_scaling") or config.get("rope_parameters") or {}
+    if not isinstance(rope, Mapping) or "factor" not in rope:
+        return 1.0
+    kind = rope.get("rope_type", rope.get("type"))
+    return 1.0 if kind in UNSCALED_ROPE_TYPES else float(rope["factor"])
+
+
+def derive_max_model_len(config: Mapping[str, Any]) -> int:
+    """The model's own length limit: the smallest length key of its language-model config, times a RoPE scaling
+    factor that extends it (vLLM's rules); 2048 when the config bounds nothing."""
+    text = text_config(config)
+    lengths = [int(text[k]) for k in LENGTH_KEYS if isinstance(text.get(k), (int, float)) and not isinstance(text.get(k), bool) and text[k] > 0]
+    if not lengths:
+        return DEFAULT_MAX_MODEL_LEN
+    return int(min(lengths) * _rope_factor(text))
+
+
+def resolve_max_model_len(requested: Union[int, str, None], derived: int) -> Tuple[int, bool]:
+    """``(tokens, fit_to_memory)``. A value above the model's limit is refused unless
+    ``OPENARC_ALLOW_LONG_MAX_MODEL_LEN=1``: past its trained length a RoPE model produces garbage."""
+    tokens = parse_max_model_len(requested)
+    if tokens is None:
+        return derived, False
+    if tokens == AUTO:
+        return derived, True
+    if tokens > derived and os.environ.get("OPENARC_ALLOW_LONG_MAX_MODEL_LEN") != "1":
+        raise ValueError(
+            f"max_model_len={tokens} is greater than the model's maximum length ({derived}, from its config.json). "
+            "Set OPENARC_ALLOW_LONG_MAX_MODEL_LEN=1 to allow it anyway."
+        )
+    return tokens, False
+
+
+def generation_limit(prompt_tokens: int, max_new_tokens: Optional[int], max_model_len: int) -> int:
+    """Tokens a request may generate: what it asked for (everything left when it did not ask), capped at
+    ``max_model_len - prompt_tokens``. A prompt that leaves no room to generate is refused."""
+    if prompt_tokens >= max_model_len:
+        raise ContextLengthError(f"Input length ({prompt_tokens}) exceeds model's maximum context length ({max_model_len}).")
+    room = max_model_len - prompt_tokens
+    return room if max_new_tokens is None else max(0, min(int(max_new_tokens), room))
+
+
+# ------------------------------------------------------------------------------------------------- layout
 def element_bytes(element_type: ov.Type, count: int) -> int:
     """Bytes of ``count`` elements, sub-byte types packed (two u4 per byte)."""
     return math.ceil(count * element_type.bitwidth / 8)
@@ -92,23 +167,14 @@ def canonical_name(port: ov.Output) -> str:
     return next((n for n in sorted(names) if not n.isdigit()), port.get_any_name())
 
 
-def block_size_for(is_gpu: bool, value_block_dim: Optional[int]) -> int:
-    """GenAI's per-device block size; XAttention shows as 256-token value-cache blocks on GPU."""
-    if not is_gpu:
-        return CPU_BLOCK_SIZE
-    return GPU_XATTENTION_BLOCK_SIZE if value_block_dim == GPU_XATTENTION_BLOCK_SIZE else GPU_BLOCK_SIZE
-
-
 def _cache_input(name: str, port: ov.Output) -> CacheInput:
     shape = port.get_partial_shape()
     if shape.rank.is_dynamic or shape.rank.get_length() < 2:
         raise RuntimeError(f"cache input {name} must have a static rank of at least 2, got {shape}")
-    dims = []
-    for axis in range(1, shape.rank.get_length()):
-        if shape[axis].is_dynamic:
-            raise RuntimeError(f"cache input {name} must be static past dim 0, got {shape}")
-        dims.append(shape[axis].get_length())
-    return CacheInput(name, port, port.get_element_type(), tuple(dims))
+    axes = range(1, shape.rank.get_length())
+    if any(shape[axis].is_dynamic for axis in axes):
+        raise RuntimeError(f"cache input {name} must be static past dim 0 (read it off the compiled model), got {shape}")
+    return CacheInput(name, port, port.get_element_type(), tuple(shape[axis].get_length() for axis in axes))
 
 
 @dataclass
@@ -120,27 +186,21 @@ class CacheLayout:
     block_size: int
 
     @classmethod
-    def from_ports(cls, ports: Sequence[ov.Output], is_gpu: bool) -> "CacheLayout":
-        block_caches, tables = [], []
-        for port in ports:
-            name = canonical_name(port)
-            if BLOCK_CACHE_RE.match(name):
-                block_caches.append(_cache_input(name, port))
-            elif LA_TABLE_RE.match(name):
-                tables.append(_cache_input(name, port))
-        value = next((c for c in block_caches if c.name.startswith("value_cache.")), None)
-        value_dim = value.row_shape[1] if value is not None and len(value.row_shape) >= 2 else None
-        block_size = block_size_for(is_gpu, value_dim)
-        for cache in block_caches:
-            if cache.name.startswith(TOKEN_AXIS_CACHES):
-                tokens = cache.row_shape[1] if len(cache.row_shape) >= 2 else None
-                if tokens != block_size:
-                    raise RuntimeError(f"{cache.name} holds {tokens} tokens per block, expected {block_size}")
-        return cls(block_caches, tables, block_size)
+    def from_ports(cls, ports: Sequence[ov.Output]) -> "CacheLayout":
+        named = [(canonical_name(port), port) for port in ports]
+        block_caches = [_cache_input(name, port) for name, port in named if BLOCK_CACHE_RE.match(name)]
+        tables = [_cache_input(name, port) for name, port in named if LA_TABLE_RE.match(name)]
+        tokens = {c.name: c.row_shape[1] for c in block_caches if c.name.startswith(TOKEN_AXIS_CACHES) and len(c.row_shape) >= 2}
+        sizes = set(tokens.values())
+        if len(sizes) > 1:
+            raise RuntimeError(f"The cache inputs disagree on tokens per block: {tokens}")
+        if block_caches and not sizes:
+            raise RuntimeError(f"No value cache to read the block size from: {[c.name for c in block_caches]}")
+        return cls(block_caches, tables, sizes.pop() if sizes else 1)
 
     @property
     def kv_block_bytes(self) -> int:
-        """Bytes of one block across every paged cache input (GenAI ``get_block_size_in_bytes``)."""
+        """Bytes of one block across every paged cache input."""
         return sum(c.row_bytes for c in self.block_caches)
 
     @property
@@ -149,136 +209,119 @@ class CacheLayout:
         return sum(t.row_bytes for t in self.tables)
 
     @property
-    def num_cache_tensors(self) -> int:
-        return len(self.block_caches) + len(self.tables)
+    def largest_block_row(self) -> int:
+        """Bytes per block of the largest block cache tensor (a device can cap one allocation)."""
+        return max((c.row_bytes for c in self.block_caches), default=0)
 
     def blocks_for(self, tokens: int) -> int:
         return math.ceil(tokens / self.block_size)
 
-    def bytes_for(self, num_blocks: int, la_rows: int = 1) -> int:
-        return num_blocks * self.kv_block_bytes + (la_rows * self.la_row_bytes if self.tables else 0)
+    def bytes_for(self, tokens: int) -> int:
+        """Bytes of a cache for ``tokens`` tokens: whole blocks and the linear-attention row."""
+        return self.blocks_for(tokens) * self.kv_block_bytes + self.la_row_bytes
 
-
-# ------------------------------------------------------------------------------------------------- reservation
-@dataclass(frozen=True)
-class CacheBudget:
-    """The scheduler config's reservation knobs. ``num_kv_blocks`` wins over ``cache_size`` (GiB)."""
-
-    cache_size: int = 0
-    num_kv_blocks: int = 0
-
-    def __post_init__(self):
-        if self.cache_size < 0 or self.num_kv_blocks < 0:
-            raise CacheBudgetError(f"cache_size and num_kv_blocks must be >= 0, got {self}")
-
-    @property
-    def fixed(self) -> bool:
-        return self.num_kv_blocks > 0 or self.cache_size > 0
-
-
-def plan_kv_blocks(layout: CacheLayout, budget: CacheBudget, available_bytes: int, la_rows: int = 1) -> Optional[int]:
-    """KV blocks to reserve at load, ``None`` for a dynamic cache (GenAI ``normalize_block_counts``, no prefix
-    caching: the linear-attention pool is one row per sequence and comes out of the budget first)."""
-    la_bytes = la_rows * layout.la_row_bytes if layout.tables else 0
-    if budget.num_kv_blocks > 0:
-        needed = layout.bytes_for(budget.num_kv_blocks, la_rows)
-        if needed > available_bytes:
-            raise CacheBudgetError(
-                f"num_kv_blocks={budget.num_kv_blocks} needs {needed} bytes; {available_bytes} are available"
-            )
-        return budget.num_kv_blocks
-    if budget.cache_size > 0:
-        budget_bytes = budget.cache_size * GIB
-        if budget_bytes > available_bytes:
-            raise CacheBudgetError(f"cache_size={budget.cache_size} GiB is more than the {available_bytes} bytes available")
-        if la_bytes > budget_bytes:
-            raise CacheBudgetError(f"the linear-attention state ({la_bytes} bytes) exceeds cache_size={budget.cache_size} GiB")
-        if layout.kv_block_bytes == 0:
+    def max_tokens_for(self, available_bytes: int, max_allocation: Optional[int] = None) -> int:
+        """The longest sequence a cache of ``available_bytes`` holds, each tensor at most ``max_allocation`` bytes
+        (0 when not even one block fits)."""
+        spare = available_bytes - self.la_row_bytes
+        if spare < 0:
             return 0
-        blocks = (budget_bytes - la_bytes) // layout.kv_block_bytes
-        if blocks == 0:
-            raise CacheBudgetError(f"cache_size={budget.cache_size} GiB holds no {layout.kv_block_bytes}-byte KV block")
-        return blocks
-    return None
-
-
-def reservation_tokens(prompt_tokens: int, max_new_tokens: Optional[int]) -> int:
-    """Tokens a dynamic cache reserves when a request arrives (GenAI ``_build_sequence_token_targets``)."""
-    target = prompt_tokens * INITIAL_MULTIPLIER
-    if max_new_tokens is not None:
-        target = min(target, prompt_tokens + max_new_tokens)
-    return max(target, prompt_tokens, 1)
+        if not self.block_caches:
+            return 2**62  # nothing grows with the sequence
+        blocks = spare // self.kv_block_bytes
+        if max_allocation is not None:
+            blocks = min(blocks, max_allocation // self.largest_block_row)
+        return blocks * self.block_size
 
 
 # ------------------------------------------------------------------------------------------------- device memory
-def _meminfo_total(path: str = "/proc/meminfo") -> Optional[int]:
+@dataclass(frozen=True)
+class DeviceMemory:
+    """What a device can give the cache: free bytes, and the most one allocation may hold (``None``: no cap)."""
+
+    free_bytes: int
+    max_allocation: Optional[int] = None
+
+
+def _meminfo(field: str, path: str = "/proc/meminfo") -> Optional[int]:
     try:
         with open(path, encoding="ascii") as handle:
             for line in handle:
-                if line.startswith("MemTotal:"):
+                if line.startswith(field + ":"):
                     return int(line.split()[1]) * 1024
     except (OSError, ValueError, IndexError):
         return None
     return None
 
 
-def cpu_available_memory() -> int:
-    """GenAI ``get_available_cpu_memory``: the machine's total memory."""
-    total = _meminfo_total()
-    if total is not None:
-        return total
-    try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    except (ValueError, OSError, AttributeError):
-        return 2**63 - 1
+def cpu_memory(core: ov.Core, device: str) -> DeviceMemory:
+    """Free host memory (``MemAvailable``: what can be allocated without swapping), measured after compilation."""
+    available = _meminfo("MemAvailable")
+    if available is None:
+        available = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
+    return DeviceMemory(available)
 
 
-def gpu_available_memory(core: ov.Core, device: str, num_cache_tensors: int) -> int:
-    """GenAI ``get_available_gpu_memory``."""
-    statistics = core.get_property(device, "GPU_MEMORY_STATISTICS")
-    used = sum(int(statistics.get(kind, 0)) for kind in ("cl_mem", "usm_device"))
-    if str(core.get_property(device, "DEVICE_TYPE")).endswith("INTEGRATED"):
-        used += int(statistics.get("usm_host", 0))
-    used = int(used * GPU_USED_MEMORY_THRESHOLD)
+def gpu_memory(core: ov.Core, device: str) -> DeviceMemory:
+    """Device memory the plugin has not allocated (weights and kernels are, once compiled), and its
+    single-allocation limit."""
+    statistics = dict(core.get_property(device, "GPU_MEMORY_STATISTICS"))
+    used = sum(int(value) for value in statistics.values())
     total = int(core.get_property(device, "GPU_DEVICE_TOTAL_MEM_SIZE"))
-    max_alloc = int(core.get_property(device, "GPU_DEVICE_MAX_ALLOC_MEM_SIZE"))
-    return max(0, min(total - used, max_alloc * max(1, num_cache_tensors)))
+    return DeviceMemory(max(0, total - used), int(core.get_property(device, "GPU_DEVICE_MAX_ALLOC_MEM_SIZE")))
+
+
+#: Device family (the execution device without its index) -> memory probe.
+MEMORY_PROBES: Dict[str, Callable[[ov.Core, str], DeviceMemory]] = {"CPU": cpu_memory, "GPU": gpu_memory}
+
+
+def device_memory(core: ov.Core, device: str) -> DeviceMemory:
+    family = device.split(".")[0]
+    if family not in MEMORY_PROBES:
+        raise RuntimeError(f"No memory probe for device {device}; known: {sorted(MEMORY_PROBES)}")
+    return MEMORY_PROBES[family](core, device)
+
+
+# ------------------------------------------------------------------------------------------------- reservation
+def _gib(num_bytes: int) -> str:
+    return f"{num_bytes / GIB:.2f}"
+
+
+def plan_reservation(layout: CacheLayout, max_model_len: int, memory: DeviceMemory, fit_to_memory: bool = False) -> int:
+    """The length to reserve the cache for: ``max_model_len`` when it fits, the longest that fits when
+    ``fit_to_memory``; otherwise ``CacheMemoryError`` naming the length that would fit."""
+    fits = layout.max_tokens_for(memory.free_bytes, memory.max_allocation)
+    if max_model_len <= fits:
+        return max_model_len
+    if fit_to_memory and fits > 0:
+        return fits
+    limit = f", at most {_gib(memory.max_allocation)} GiB per cache tensor" if memory.max_allocation is not None else ""
+    message = (
+        f"To serve one request of max_model_len={max_model_len} tokens, {_gib(layout.bytes_for(max_model_len))} GiB "
+        f"of cache is needed, which is more than the free device memory ({_gib(memory.free_bytes)} GiB{limit})."
+    )
+    if fits > 0:
+        message += f" Based on the free memory, the estimated maximum model length is {fits}."
+    raise CacheMemoryError(message + " Decrease max_model_len, set it to 'auto', or quantize the cache (KV_CACHE_PRECISION).")
 
 
 # ------------------------------------------------------------------------------------------------- allocation
 class PagedCache:
-    """The cache tensors of one compiled paged model, bound to its infer request.
+    """Every cache tensor of one compiled paged model, allocated once for ``tokens`` tokens and bound to its request."""
 
-    ``reserve`` / ``grow_for`` size the block caches; ``clear`` frees them (a dynamic cache between requests).
-    The linear-attention tables hold one row and are allocated once.
-    """
-
-    def __init__(
-        self,
-        layout: CacheLayout,
-        request: ov.InferRequest,
-        context: Optional[ov.RemoteContext] = None,
-        fixed_blocks: Optional[int] = None,
-        available_memory: Optional[Callable[[], int]] = None,
-    ):
+    def __init__(self, layout: CacheLayout, request: ov.InferRequest, tokens: int, context: Optional[ov.RemoteContext] = None):
         self.layout = layout
-        self.request = request
         self.context = context
-        self.fixed_blocks = fixed_blocks
-        self.available_memory = available_memory
-        self.num_blocks = 0
+        self.num_blocks = layout.blocks_for(tokens) if layout.block_caches else 0
         self.caches: Dict[str, ov.Tensor] = {}
         self.tables: Dict[str, ov.Tensor] = {}
-        for table in layout.tables:
-            tensor = self._new_tensor(table, 1)
-            self.tables[table.name] = tensor
-            request.set_tensor(table.port, tensor)
-        if fixed_blocks is not None and fixed_blocks > 0:
-            self._resize(fixed_blocks)
-
-    @property
-    def fixed(self) -> bool:
-        return self.fixed_blocks is not None
+        for cache, rows, tensors in [(c, self.num_blocks, self.caches) for c in layout.block_caches] + [(t, 1, self.tables) for t in layout.tables]:
+            tensors[cache.name] = self._new_tensor(cache, rows)
+            request.set_tensor(cache.port, tensors[cache.name])
+        # A device table is zeroed by copying from a host tensor of zeros.
+        self._zeros = {n: ov.Tensor(t.get_element_type(), t.get_shape()) for n, t in self.tables.items()} if context is not None else {}
+        for zeros in self._zeros.values():
+            np.asarray(zeros.data).reshape(-1).view(np.uint8)[...] = 0
 
     @property
     def capacity_tokens(self) -> int:
@@ -286,84 +329,24 @@ class PagedCache:
 
     @property
     def allocated_bytes(self) -> int:
-        """Bytes of every cache tensor currently allocated (blocks and linear-attention rows)."""
-        return sum(int(t.get_byte_size()) for t in self.caches.values()) + sum(int(t.get_byte_size()) for t in self.tables.values())
+        return sum(int(t.get_byte_size()) for t in (*self.caches.values(), *self.tables.values()))
 
     def _new_tensor(self, cache: CacheInput, rows: int) -> ov.Tensor:
         if self.context is not None:
             return self.context.create_tensor(cache.element_type, cache.shape(rows), {})
         return ov.Tensor(cache.element_type, cache.shape(rows))
 
-    def _copy_prefix(self, old: ov.Tensor, new: ov.Tensor) -> None:
-        """The old blocks into the first blocks of ``new``."""
-        if self.context is not None:
-            end = list(old.get_shape())
-            ov.RemoteTensor(new, ov.Coordinate([0] * len(end)), ov.Coordinate(end)).copy_from(old)
-            return
-        size = int(old.get_byte_size())
-        source = np.asarray(old.data).reshape(-1).view(np.uint8)
-        target = np.asarray(new.data).reshape(-1).view(np.uint8)
-        target[:size] = source[:size]
-
-    def _resize(self, num_blocks: int) -> None:
-        for cache in self.layout.block_caches:
-            tensor = self._new_tensor(cache, num_blocks)
-            old = self.caches.get(cache.name)
-            if old is not None and self.num_blocks > 0:
-                self._copy_prefix(old, tensor)
-            self.caches[cache.name] = tensor
-            self.request.set_tensor(cache.port, tensor)
-        self.num_blocks = num_blocks
-
-    def reserve(self, tokens: int) -> None:
-        """Make room for ``tokens`` cached tokens in one allocation (a dynamic cache), or check a fixed one."""
-        self.grow_for(tokens, step_tokens=0)
-
-    def grow_for(self, tokens: int, step_tokens: int = GROWTH_TOKENS) -> None:
-        """Capacity for ``tokens`` cached tokens. A dynamic cache grows to at least ``step_tokens`` more than it
-        had, as far as available memory allows; a fixed one raises ``CacheCapacityError``."""
-        needed = self.layout.blocks_for(tokens)
-        if needed <= self.num_blocks:
-            return
-        if self.fixed:
-            raise CacheCapacityError(
-                f"The sequence needs {tokens} cached tokens; the reserved cache holds {self.capacity_tokens} "
-                f"({self.num_blocks} blocks of {self.layout.block_size})"
-            )
-        target = max(needed, self.num_blocks + self.layout.blocks_for(step_tokens)) if self.num_blocks else needed
-        if self.available_memory is not None:
-            spare = self.available_memory()
-            affordable = self.num_blocks + spare // max(1, self.layout.kv_block_bytes)
-            if affordable < needed:
-                raise CacheCapacityError(
-                    f"The sequence needs {tokens} cached tokens ({needed} blocks); device memory allows {affordable}"
-                )
-            target = min(target, affordable)
-        self._resize(target)
-
-    def clear(self) -> None:
-        """Free the block caches (a dynamic cache, between requests): the request is rebound to empty tensors so it
-        holds no reference to the old ones."""
-        if self.fixed or self.num_blocks == 0:
-            return
-        for cache in self.layout.block_caches:
-            empty = self._new_tensor(cache, 0)
-            self.caches[cache.name] = empty
-            self.request.set_tensor(cache.port, empty)
-        self.num_blocks = 0
-
     def zero_tables(self) -> None:
-        """A new sequence starts from a zero linear-attention state (GenAI queues the same zeroing before a
-        sequence's first step: the paged kernels read the row even at past_len 0)."""
-        for tensor in self.tables.values():
+        """A new sequence starts from a zero linear-attention state: the paged kernels read the row even at
+        past_len 0."""
+        for name, tensor in self.tables.items():
             if self.context is not None:
-                zero = ov.Tensor(tensor.get_element_type(), tensor.get_shape())
-                np.asarray(zero.data).reshape(-1).view(np.uint8)[...] = 0
-                tensor.copy_from(zero)
+                tensor.copy_from(self._zeros[name])
             else:
                 np.asarray(tensor.data).reshape(-1).view(np.uint8)[...] = 0
 
     def release(self) -> None:
         self.caches.clear()
         self.tables.clear()
+        self._zeros.clear()
         self.num_blocks = 0

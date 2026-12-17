@@ -27,7 +27,7 @@ import openvino as ov
 
 from src.engine.openvino.vlm.embedder import EmbeddedPrompt, PromptEmbedder
 from src.engine.openvino.vlm.ir import ir_path
-from src.engine.openvino.vlm.kv_cache import CacheBudget, reservation_tokens
+from src.engine.openvino.vlm.kv_cache import DeviceMemory, derive_max_model_len, generation_limit, resolve_max_model_len
 from src.engine.openvino.vlm.paged import PagedLanguageModel
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, read_json
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
@@ -82,8 +82,10 @@ class VLMPipeline:
     :param properties: Compile properties for every IR (``INFERENCE_PRECISION_HINT``, ``KV_CACHE_PRECISION``,
         ``CACHE_DIR``...).
     :param prefill_chunk: Prompt tokens per prefill step; ``None`` prefills the whole prompt at once.
-    :param cache_budget: KV cache reservation (``scheduler_config`` ``cache_size`` / ``num_kv_blocks``): reserved at
-        load when set; otherwise each request reserves its own cache and frees it when it ends (``kv_cache``).
+    :param max_model_len: Prompt + generated tokens of one request (vLLM's ``max_model_len``): the model's own limit
+        by default, an int or ``"32k"``, or ``"auto"`` for the model's limit capped by free memory. The cache for it
+        is reserved here, once (``kv_cache``).
+    :param memory: What the device can give the cache (tests pass their own; measured after compilation otherwise).
     """
 
     def __init__(
@@ -92,9 +94,10 @@ class VLMPipeline:
         device: str = "CPU",
         properties: Optional[Mapping[str, Any]] = None,
         prefill_chunk: Optional[int] = None,
-        cache_budget: CacheBudget = CacheBudget(),
+        max_model_len: int | str | None = None,
         core: Optional[ov.Core] = None,
         preprocessor: Optional[Preprocessor] = None,
+        memory: Optional[Callable[[], DeviceMemory]] = None,
     ):
         self.model_dir = Path(model_dir)
         self.device = device
@@ -105,14 +108,19 @@ class VLMPipeline:
         self.model_type = self.config.get("model_type")
         self.preprocessor = preprocessor or load_preprocessor(self.model_dir, self.config)
         self.tokenizer = self.preprocessor.tokenizer
+        self.model_max_len = derive_max_model_len(self.config)
+        requested_len, fit_to_memory = resolve_max_model_len(max_model_len, self.model_max_len)
         self.embedder = PromptEmbedder(self.model_dir, self.core, device, self.properties, self.preprocessor.encoders, self.config)
         self.language_model = PagedLanguageModel(
             self.core.read_model(ir_path(self.model_dir, "language")),
             self.core,
             device,
             self.properties,
-            budget=cache_budget,
+            max_model_len=requested_len,
+            fit_to_memory=fit_to_memory,
+            memory=memory,
         )
+        self.max_model_len = self.language_model.max_model_len
         self.embedder.bind(self.language_model)
         self.default_generation_config = GenerationConfig.from_model_dir(self.model_dir)
         self._cancel = threading.Event()
@@ -136,6 +144,11 @@ class VLMPipeline:
 
     def prepare_ids(self, input_ids: Any) -> PreparedPrompt:
         return self.preprocessor.from_ids(input_ids)
+
+    def generation_limit(self, prepared: PreparedPrompt, config: Optional[GenerationConfig] = None) -> int:
+        """Tokens the request may generate (``ContextLengthError`` when its prompt leaves no room)."""
+        config = config or self.default_generation_config
+        return generation_limit(len(prepared.input_ids), config.max_new_tokens, self.max_model_len)
 
     def generation_config(self, **overrides: Any) -> GenerationConfig:
         base = self.default_generation_config
@@ -169,23 +182,17 @@ class VLMPipeline:
         return logits
 
     def stream(self, prepared: PreparedPrompt, config: Optional[GenerationConfig] = None, metrics: Optional[PerfMetrics] = None) -> Iterator[int]:
-        """Yield generated token ids; ``metrics`` (if given) is filled as generation proceeds. A dynamic KV cache is
-        reserved for the request up front and freed when the generator finishes or is closed."""
+        """Yield generated token ids, at most ``generation_limit``; ``metrics`` (if given) is filled as generation
+        proceeds."""
         config = config or self.default_generation_config
         metrics = metrics if metrics is not None else PerfMetrics()
+        limit = self.generation_limit(prepared, config)
         self._cancel.clear()
         self._finish_reason = "length"
-        try:
-            yield from self._stream(prepared, config, metrics)
-        finally:
-            self.language_model.clear()
-
-    def _stream(self, prepared: PreparedPrompt, config: GenerationConfig, metrics: PerfMetrics) -> Iterator[int]:
         start = time.perf_counter()
         prompt = self.embedder.embed(prepared)
         metrics.embed_s = time.perf_counter() - start
         metrics.num_input_tokens = len(prompt)
-        self.language_model.reserve(reservation_tokens(len(prompt), config.max_new_tokens))
         sampler = Sampler(config, prepared.input_ids, prepared.suppressed_token_ids)
         logits = self.prefill(prompt)
         if logits is None:
@@ -194,13 +201,13 @@ class VLMPipeline:
         past = len(prompt)
         token = sampler.sample(logits[-1])
         metrics.ttft_s = time.perf_counter() - start
-        for index in range(config.max_new_tokens):
+        for index in range(limit):
             if sampler.is_stop(token):
                 self._finish_reason = "stop"
                 return
             metrics.num_generated_tokens += 1
             yield token
-            if index + 1 >= config.max_new_tokens:
+            if index + 1 >= limit:
                 break
             if self._cancel.is_set():
                 self._finish_reason = "cancelled"
@@ -224,7 +231,7 @@ class VLMPipeline:
         tokens: List[int] = []
         start = time.perf_counter()
         finish = None
-        with contextlib.closing(self.stream(prepared, config, metrics)) as stream:  # frees a dynamic cache on early stop
+        with contextlib.closing(self.stream(prepared, config, metrics)) as stream:
             for token in stream:
                 tokens.append(token)
                 if on_token is not None and on_token(token):

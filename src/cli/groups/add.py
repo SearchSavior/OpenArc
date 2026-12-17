@@ -22,6 +22,24 @@ from ..modules.config_options import (
 from ..utils import validate_model_path, resolve_tool_call_parser
 
 
+class MaxModelLenType(click.ParamType):
+    """``--max-model-len``: tokens, ``32k`` / ``32K`` / ``1M``, or ``auto`` / ``-1``; written as given."""
+
+    name = "max_model_len"
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return None
+        from src.engine.openvino.vlm.kv_cache import parse_max_model_len  # imports OpenVINO: only when used
+
+        try:
+            parse_max_model_len(value)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from None
+        text = str(value).strip()
+        return int(text) if text.lstrip("-").isdigit() else text
+
+
 class ContextWindowType(click.ParamType):
     """``--context-window`` accepts a positive integer (tokens) or ``auto``.
 
@@ -110,6 +128,14 @@ class ContextWindowType(click.ParamType):
     required=False,
     default=None,
     help='Tool-call output format for this model (qwen35 XML, hermes JSON, gemma4 call syntax, or museglimmer Harmony atem). llm/vlm only; required for tool calling.')
+@click.option('--max-model-len',
+    type=MaxModelLenType(),
+    required=False,
+    default=None,
+    help="openvino VLM engine: prompt + generated tokens of one request (vLLM's max_model_len). "
+    "The KV cache for it is reserved once at load; the load fails if it does not fit in free device memory. "
+    "Omit for the model's own limit from config.json; an integer or 32k / 32K / 1M; 'auto' (or -1) for the "
+    "model's limit capped by free memory.")
 @click.option('--context-window', '--cw',
     type=ContextWindowType(),
     required=False,
@@ -122,7 +148,7 @@ class ContextWindowType(click.ParamType):
     "model's real max_position_embeddings triggers a loud warning on `openarc serve`/`openarc load`.")
 @config_options
 @click.pass_context
-def add(ctx, model_path, model_name, engine, model_type, device, runtime_config, cache_dir, draft_model_path, draft_device, num_assistant_tokens, assistant_confidence_threshold, tool_call_parser, context_window, **config_values):
+def add(ctx, model_path, model_name, engine, model_type, device, runtime_config, cache_dir, draft_model_path, draft_device, num_assistant_tokens, assistant_confidence_threshold, tool_call_parser, max_model_len, context_window, **config_values):
     """- Add a model configuration to the config file.
 
     \b
@@ -208,6 +234,9 @@ def add(ctx, model_path, model_name, engine, model_type, device, runtime_config,
         entry["load_config"]["num_assistant_tokens"] = num_assistant_tokens
     if assistant_confidence_threshold is not None:
         entry["load_config"]["assistant_confidence_threshold"] = assistant_confidence_threshold
+
+    if max_model_len is not None:
+        entry["load_config"]["max_model_len"] = max_model_len
 
     if tool_call_parser:
         entry["load_config"]["tool_call_parser"] = tool_call_parser

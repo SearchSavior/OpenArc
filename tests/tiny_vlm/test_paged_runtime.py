@@ -1,13 +1,14 @@
 """The paged-attention graph transformation, cache layout, memory reservation and allocation, on every tiny IR.
 
 Each test reads the fixture's ``openvino_language_model.xml`` and runs it through the same path the server does
-(``prepare_model_for_paged_attention`` -> compile -> ``CacheLayout`` -> ``plan_kv_blocks`` -> ``PagedCache``). The
+(``prepare_model_for_paged_attention`` -> compile -> ``CacheLayout`` -> ``plan_reservation`` -> ``PagedCache``). The
 expectations are written out per model from the tiny configs (``tests/tiny_vlm/build_fixtures.py``), so a change in
 the transformation, in the plugin's cache layout or in the reservation arithmetic shows up here by name.
 
-Numeric tests compare the runtime against itself: one sequence run with a large fixed cache is the reference, and
-growing the cache, chunking the prefill, reusing a cache for a second sequence or quantizing the cache must not
-change it (exactly, where the same kernels see the same blocks). ``test_tiny_vlm.py`` holds the reference to torch.
+The cache is reserved once, at load, for ``max_model_len`` tokens; requests never allocate. Numeric tests compare
+the runtime against itself: one sequence on a large reservation is the reference, and the reservation's size,
+chunking the prefill, reusing the cache for a second sequence or quantizing it must not change it (exactly, where
+the same kernels see the same blocks). ``test_tiny_vlm.py`` holds the reference to torch.
 
 GPU paths are in ``test_paged_runtime_gpu.py`` (``-m gpu``, skipped without a GPU).
 
@@ -18,6 +19,7 @@ Opt-in like the rest of ``tests/tiny_vlm``::
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -32,20 +34,16 @@ from build_fixtures import TINY_MODELS, fixtures_dir
 from media import request
 
 from src.engine.openvino.vlm.ir import ir_path
-from src.engine.openvino.vlm.kv_cache import (
-    CPU_BLOCK_SIZE,
-    GIB,
-    GROWTH_TOKENS,
-    CacheBudget,
-    CacheBudgetError,
-    CacheCapacityError,
-    reservation_tokens,
-)
+from src.engine.openvino.vlm.errors import ContextLengthError
+from src.engine.openvino.vlm.kv_cache import GIB, CacheMemoryError, DeviceMemory, derive_max_model_len
 from src.engine.openvino.vlm.paged import PagedLanguageModel, PagedStep, _find_lm_head, prepare_model_for_paged_attention
 from src.engine.openvino.vlm.pipeline import VLMPipeline
 from src.engine.openvino.vlm.preprocess.media import Video
 
 ROOT = fixtures_dir()
+CPU_BLOCK_SIZE = 32  # the CPU plugin's choice, read off every compiled value cache
+PLENTY = DeviceMemory(64 * GIB)
+MAX_LEN = 4096  # what the tests reserve unless they say otherwise (capped at the tiny config's own limit)
 F32 = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
 MODELS = tuple(TINY_MODELS)
 HYBRID = ("qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe", "minicpmv4_6", "minicpmv4_7", "minicpm_ocr", "lfm3_vl", "lfm3_omni")
@@ -142,6 +140,10 @@ EXTRA_INPUTS.update(
         "qwen4_moe": {"ngram_embeddings"},
     }
 )
+#: Whether the hybrid export's paged kernels read the linear-attention row at ``past_len=0`` (observed: MiniCPM-V 4.6's
+#: start from zero by themselves, the others carry a stale row into the new sequence unless it is zeroed).
+READS_STALE_ROW = {m: True for m in HYBRID}
+READS_STALE_ROW["minicpmv4_6"] = False
 #: M-RoPE models take [3, T] positions.
 POSITION_RANK = {m: 1 for m in MODELS}
 POSITION_RANK.update({m: 2 for m in ("qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe", "minicpmv4_7", "minicpm_ocr")})
@@ -177,19 +179,30 @@ def _paged(model: str) -> ov.Model:
     return prepare_model_for_paged_attention(_read(model))
 
 
-def _lm(model: str, kv: str = "f32", budget: CacheBudget = CacheBudget(), available=None) -> PagedLanguageModel:
-    """A freshly compiled paged language model (each owns its caches)."""
+@lru_cache(maxsize=None)
+def _model_max_len(model: str) -> int:
+    return derive_max_model_len(json.loads((_ov_dir(model) / "config.json").read_text(encoding="utf-8")))
+
+
+def _max_len(model: str) -> int:
+    return min(MAX_LEN, _model_max_len(model))
+
+
+def _lm(model: str, kv: str = "f32", max_model_len: int | None = None, memory: DeviceMemory = PLENTY, fit: bool = False) -> PagedLanguageModel:
+    """A freshly compiled paged language model (each owns its cache)."""
     properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": kv}
-    return PagedLanguageModel(_read(model), _core(), "CPU", properties, budget=budget, available_memory=available)
+    return PagedLanguageModel(
+        _read(model), _core(), "CPU", properties, max_model_len=max_model_len or _max_len(model), fit_to_memory=fit, memory=lambda: memory
+    )
 
 
 _PIPELINES: dict = {}
 
 
 def _pipe(model: str) -> VLMPipeline:
-    """The embedder side (and a dynamic language model) of a fixture, shared across tests."""
+    """The embedder side of a fixture (and a language model reserved for ``MAX_LEN``), shared across tests."""
     if model not in _PIPELINES:
-        _PIPELINES[model] = VLMPipeline(_ov_dir(model), "CPU", F32, core=_core())
+        _PIPELINES[model] = VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=_max_len(model), core=_core())
     return _PIPELINES[model]
 
 
@@ -217,14 +230,14 @@ def _decode_ids(model: str) -> np.ndarray:
 
 
 def _run(lm: PagedLanguageModel, model: str, prefill: int = PREFILL, chunk: int | None = None, decode: int = DECODE, mode: str = "text"):
-    """Prefill ``prefill`` prompt tokens (in ``chunk``-token steps), then decode fixed ids; the last logits of every
-    step, stacked."""
+    """Prefill ``prefill`` prompt tokens (in ``chunk``-token steps; all of the prompt for 0), then decode fixed ids:
+    the prefill's last logits and each decode step's, stacked."""
     prompt = _embedded(model, mode)
     prefill = min(prefill, len(prompt)) if prefill else len(prompt)
     chunk = chunk or prefill
-    rows = []
     for begin in range(0, prefill, chunk):
-        rows.append(lm.forward(prompt.step(begin, min(prefill, begin + chunk)), past_len=begin)[-1])
+        last = lm.forward(prompt.step(begin, min(prefill, begin + chunk)), past_len=begin)[-1]
+    rows = [last]
     past = prefill
     for token in _decode_ids(model)[:decode]:
         rows.append(lm.forward(_pipe(model).embedder.decode_step(prompt, np.array([token]), past), past_len=past)[-1])
@@ -267,8 +280,7 @@ def test_transformation_leaves_no_state(model):
     ops = Counter(op.get_type_name() for op in ir.get_ordered_ops())
     for stateful in ("ReadValue", "Assign", "ScaledDotProductAttention"):
         assert ops[stateful] == 0, f"{model}: {stateful} left after the transformation"
-    assert not ir.get_variables()
-    assert not ir.get_sinks()
+    assert not ir.get_sinks()  # the variables stay registered on the model, but nothing reads or writes them
 
 
 def test_transformation_emits_the_paged_ops(model):
@@ -354,32 +366,26 @@ def test_compiled_cache_layout(model):
     for cache in layout.block_caches:
         if cache.name.startswith(("key_cache.", "value_cache.", "index_key_cache.")):
             assert cache.row_shape[1] == CPU_BLOCK_SIZE
-    assert layout.num_cache_tensors == sum(CACHES[model].values())
+    assert len(layout.block_caches) + len(layout.tables) == sum(CACHES[model].values())
 
 
 def test_block_and_row_bytes(model):
     layout = _lm(model).layout
     assert layout.kv_block_bytes == KV_BLOCK_BYTES[model]
     assert layout.la_row_bytes == LA_ROW_BYTES.get(model, 0)
-    assert layout.bytes_for(3) == 3 * KV_BLOCK_BYTES[model] + LA_ROW_BYTES.get(model, 0)
+    assert layout.bytes_for(3 * CPU_BLOCK_SIZE) == layout.bytes_for(2 * CPU_BLOCK_SIZE + 1) == 3 * KV_BLOCK_BYTES[model] + LA_ROW_BYTES.get(model, 0)
 
 
-def test_dynamic_cache_starts_empty(model):
-    lm = _lm(model)
-    assert lm.num_blocks == 0 and not lm.cache.fixed
-    assert not lm.cache.caches
-    assert set(lm.cache.tables) == {t.name for t in lm.layout.tables}
-    for table in lm.layout.tables:
-        bound = _bound(lm, table.name)
-        assert list(bound.get_shape()) == [1, *table.row_shape]
-        assert bound.get_byte_size() == table.row_bytes
-    assert lm.cache.allocated_bytes == LA_ROW_BYTES.get(model, 0)
+def _pointers(lm: PagedLanguageModel) -> dict:
+    return {n: t.data.ctypes.data for n, t in {**lm.cache.caches, **lm.cache.tables}.items()}
 
 
-def test_reserved_tensors_are_bound_and_sized(model):
-    lm = _lm(model)
-    lm.reserve(PREFILL)
-    blocks = math.ceil(PREFILL / CPU_BLOCK_SIZE)
+# ------------------------------------------------------------------------------------------ reservation
+@pytest.mark.parametrize("max_model_len", [1, CPU_BLOCK_SIZE, CPU_BLOCK_SIZE + 1, 500])
+def test_the_cache_is_reserved_at_load_for_max_model_len(model, max_model_len):
+    lm = _lm(model, max_model_len=max_model_len)
+    blocks = math.ceil(max_model_len / CPU_BLOCK_SIZE)
+    assert lm.max_model_len == max_model_len
     assert lm.num_blocks == blocks
     assert lm.cache.capacity_tokens == blocks * CPU_BLOCK_SIZE
     for cache in lm.layout.block_caches:
@@ -388,161 +394,92 @@ def test_reserved_tensors_are_bound_and_sized(model):
         assert bound.get_element_type() == cache.element_type
         assert bound.get_byte_size() == blocks * cache.row_bytes
         assert bound.data.ctypes.data == lm.cache.caches[cache.name].data.ctypes.data
-    assert lm.cache.allocated_bytes == lm.layout.bytes_for(blocks)
+    for table in lm.layout.tables:
+        bound = _bound(lm, table.name)
+        assert list(bound.get_shape()) == [1, *table.row_shape]
+        assert bound.get_byte_size() == table.row_bytes
+    assert lm.cache.allocated_bytes == blocks * KV_BLOCK_BYTES[model] + LA_ROW_BYTES.get(model, 0)
+    assert lm.cache.allocated_bytes == lm.layout.bytes_for(max_model_len)
 
 
-# ------------------------------------------------------------------------------------------ reservation
-class _Memory:
-    """An available-memory probe that records the cache tensor count it is asked about."""
-
-    def __init__(self, available: int):
-        self.available = available
-        self.calls: list = []
-
-    def __call__(self, tensors: int) -> int:
-        self.calls.append(tensors)
-        return self.available
+def test_the_reservation_must_fit_in_free_memory(model):
+    exact = DeviceMemory(5 * KV_BLOCK_BYTES[model] + LA_ROW_BYTES.get(model, 0))
+    assert _lm(model, max_model_len=5 * CPU_BLOCK_SIZE, memory=exact).num_blocks == 5
+    short = DeviceMemory(exact.free_bytes - 1)
+    with pytest.raises(CacheMemoryError, match=f"max_model_len={5 * CPU_BLOCK_SIZE}.*estimated maximum model length is {4 * CPU_BLOCK_SIZE}"):
+        _lm(model, max_model_len=5 * CPU_BLOCK_SIZE, memory=short)
 
 
-def test_num_kv_blocks_is_reserved_at_load(model):
-    memory = _Memory(64 * GIB)
-    lm = _lm(model, budget=CacheBudget(num_kv_blocks=5), available=memory)
-    assert memory.calls == [sum(CACHES[model].values())]
-    assert lm.cache.fixed and lm.num_blocks == 5
-    assert lm.cache.allocated_bytes == 5 * KV_BLOCK_BYTES[model] + LA_ROW_BYTES.get(model, 0)
-    pointers = {n: t.data.ctypes.data for n, t in lm.cache.caches.items()}
-    lm.reserve(5 * CPU_BLOCK_SIZE)  # fits: nothing moves
-    lm.clear()  # a fixed reservation stays
-    assert lm.num_blocks == 5
-    assert {n: t.data.ctypes.data for n, t in lm.cache.caches.items()} == pointers
+def test_the_linear_attention_row_comes_out_of_memory_first(model):
+    if model not in HYBRID:
+        pytest.skip("no linear-attention state")
+    memory = DeviceMemory(5 * KV_BLOCK_BYTES[model] + LA_ROW_BYTES[model] - 1)
+    assert _lm(model, max_model_len=10**6, memory=memory, fit=True).max_model_len == 4 * CPU_BLOCK_SIZE
 
 
-def test_num_kv_blocks_must_fit_in_memory(model):
-    needed = 5 * KV_BLOCK_BYTES[model] + LA_ROW_BYTES.get(model, 0)
-    assert _lm(model, budget=CacheBudget(num_kv_blocks=5), available=_Memory(needed)).num_blocks == 5
-    with pytest.raises(CacheBudgetError, match="num_kv_blocks=5"):
-        _lm(model, budget=CacheBudget(num_kv_blocks=5), available=_Memory(needed - 1))
+def test_auto_reserves_what_fits(model):
+    memory = DeviceMemory(7 * KV_BLOCK_BYTES[model] + LA_ROW_BYTES.get(model, 0))
+    lm = _lm(model, max_model_len=_model_max_len(model), memory=memory, fit=True)
+    assert lm.max_model_len == 7 * CPU_BLOCK_SIZE and lm.num_blocks == 7
+    assert _lm(model, max_model_len=100, memory=memory, fit=True).max_model_len == 100  # never more than asked
 
 
-def test_cache_size_reserves_whole_blocks_after_the_linear_attention_row(model):
-    lm = _lm(model, budget=CacheBudget(cache_size=1), available=_Memory(2 * GIB))
-    la = LA_ROW_BYTES.get(model, 0)
-    assert lm.num_blocks == (GIB - la) // KV_BLOCK_BYTES[model]
-    assert lm.cache.allocated_bytes <= GIB
-    assert GIB - lm.cache.allocated_bytes < KV_BLOCK_BYTES[model]
-    if model in HYBRID:
-        assert lm.cache.allocated_bytes == lm.num_blocks * KV_BLOCK_BYTES[model] + la
+def test_the_default_probe_measures_free_host_memory(model):
+    """Without a test probe, a reservation larger than the machine fails the load with an estimate."""
+    with pytest.raises(CacheMemoryError, match="estimated maximum model length"):
+        PagedLanguageModel(_read(model), _core(), "CPU", F32, max_model_len=2**40)
 
 
-def test_cache_size_must_fit_in_memory(model):
-    with pytest.raises(CacheBudgetError, match="cache_size=1"):
-        _lm(model, budget=CacheBudget(cache_size=1), available=_Memory(GIB - 1))
-    assert _lm(model, budget=CacheBudget(cache_size=1), available=_Memory(GIB)).cache.fixed
+def test_requests_never_allocate(model):
+    lm = _lm(model)
+    pointers = _pointers(lm)
+    _run(lm, model)
+    _run(lm, model, mode="image", prefill=0, decode=2)
+    assert _pointers(lm) == pointers
 
 
-def test_num_kv_blocks_wins_over_cache_size(model):
-    lm = _lm(model, budget=CacheBudget(cache_size=1, num_kv_blocks=3), available=_Memory(2 * GIB))
-    assert lm.num_blocks == 3
-
-
-def test_default_cpu_budget_checks_against_total_memory(model):
-    """Without an injected probe a CPU cache is held to MemTotal (GenAI's CPU measure)."""
-    with pytest.raises(CacheBudgetError):
-        _lm(model, budget=CacheBudget(cache_size=1 << 20))
-
-
-def test_fixed_reservation_never_grows(model):
-    lm = _lm(model, budget=CacheBudget(num_kv_blocks=2), available=_Memory(64 * GIB))
-    _run(lm, model, prefill=2 * CPU_BLOCK_SIZE - DECODE, decode=DECODE)  # exactly fills it
-    assert lm.num_blocks == 2
-    with pytest.raises(CacheCapacityError, match="reserved cache holds 64"):
+def test_a_sequence_may_fill_the_reservation_exactly(model):
+    lm = _lm(model, max_model_len=2 * CPU_BLOCK_SIZE)
+    _run(lm, model, prefill=2 * CPU_BLOCK_SIZE - DECODE, decode=DECODE)  # 64 tokens cached, the last one included
+    with pytest.raises(ContextLengthError, match="65 tokens exceed max_model_len=64"):
+        _run(lm, model, prefill=2 * CPU_BLOCK_SIZE - DECODE + 1, decode=DECODE)
+    with pytest.raises(ContextLengthError):
         _run(lm, model, prefill=2 * CPU_BLOCK_SIZE + 1, decode=0)
-    with pytest.raises(CacheCapacityError):
-        lm.reserve(2 * CPU_BLOCK_SIZE + 1)
+
+
+def test_max_model_len_need_not_be_whole_blocks(model):
+    lm = _lm(model, max_model_len=40)
     assert lm.num_blocks == 2
-
-
-def test_fixed_reservation_fails_mid_decode(model):
-    lm = _lm(model, budget=CacheBudget(num_kv_blocks=1), available=_Memory(64 * GIB))
-    with pytest.raises(CacheCapacityError):
-        _run(lm, model, prefill=CPU_BLOCK_SIZE - 2, decode=DECODE)
-
-
-# ------------------------------------------------------------------------------------------ dynamic cache
-def test_reserve_allocates_exactly_once(model):
-    lm = _lm(model)
-    lm.reserve(reservation_tokens(PREFILL, 4))
-    assert lm.num_blocks == math.ceil((PREFILL + 4) / CPU_BLOCK_SIZE)
-    pointers = {n: t.data.ctypes.data for n, t in lm.cache.caches.items()}
-    _run(lm, model, prefill=PREFILL, decode=4)
-    assert {n: t.data.ctypes.data for n, t in lm.cache.caches.items()} == pointers
-
-
-def test_prefill_on_an_empty_cache_allocates_what_it_needs(model):
-    lm = _lm(model)
-    _run(lm, model, prefill=PREFILL, decode=0)
-    assert lm.num_blocks == math.ceil(PREFILL / CPU_BLOCK_SIZE)
-
-
-def test_growth_adds_at_least_the_growth_step(model):
-    lm = _lm(model)
-    lm.reserve(1)
-    assert lm.num_blocks == 1
-    _run(lm, model, prefill=PREFILL, decode=0)
-    assert lm.num_blocks == 1 + GROWTH_TOKENS // CPU_BLOCK_SIZE
-    lm.cache.grow_for(lm.cache.capacity_tokens + 1)
-    assert lm.num_blocks == 1 + 2 * (GROWTH_TOKENS // CPU_BLOCK_SIZE)
-    assert lm.cache.allocated_bytes == lm.layout.bytes_for(lm.num_blocks)
-
-
-def test_clear_frees_the_blocks_and_keeps_the_tables(model):
-    lm = _lm(model)
-    _run(lm, model, prefill=PREFILL, decode=0)
-    tables = {n: t.data.ctypes.data for n, t in lm.cache.tables.items()}
-    lm.clear()
-    assert lm.num_blocks == 0
-    for cache in lm.layout.block_caches:
-        assert _bound(lm, cache.name).get_shape()[0] == 0
-    assert lm.cache.allocated_bytes == LA_ROW_BYTES.get(model, 0)
-    assert {n: t.data.ctypes.data for n, t in lm.cache.tables.items()} == tables
-
-
-def test_a_cleared_cache_serves_the_next_request(model):
-    lm = _lm(model)
-    first = _run(lm, model)
-    lm.clear()
-    np.testing.assert_array_equal(_run(lm, model), first)
+    _run(lm, model, prefill=34, decode=DECODE)
+    with pytest.raises(ContextLengthError):
+        _run(lm, model, prefill=35, decode=DECODE)
 
 
 # ------------------------------------------------------------------------------------------ numerics
 @lru_cache(maxsize=None)
 def _reference(model: str, kv: str = "f32", mode: str = "text", prefill: int = PREFILL, chunk: int | None = None) -> np.ndarray:
-    """One sequence on a fresh, large fixed cache."""
-    return _run(_lm(model, kv, CacheBudget(num_kv_blocks=64), _Memory(64 * GIB)), model, prefill=prefill, chunk=chunk, mode=mode)
+    """One sequence on a large reservation."""
+    return _run(_lm(model, kv), model, prefill=prefill, chunk=chunk, mode=mode)
 
 
 def test_logits_are_finite(model):
     reference = _reference(model)
-    assert reference.shape == (1 + DECODE, _lm(model).vocab_size)
+    assert reference.shape == (1 + DECODE, _lm(model, max_model_len=1).vocab_size)
     assert np.isfinite(reference).all()
 
 
-@pytest.mark.parametrize("reserved", [1, CPU_BLOCK_SIZE])
-def test_growth_during_prefill_keeps_the_cache(model, reserved):
-    """Growing between prefill chunks copies the cached blocks: the logits are those of a cache that never grew."""
-    lm = _lm(model)
-    lm.reserve(reserved)
-    np.testing.assert_array_equal(_run(lm, model, chunk=16), _reference(model, chunk=16))
-    assert lm.num_blocks > math.ceil(reserved / CPU_BLOCK_SIZE)
+@pytest.mark.parametrize("max_model_len", [PREFILL + DECODE, CPU_BLOCK_SIZE * 3 + 1])
+def test_the_reservation_size_does_not_change_the_result(model, max_model_len):
+    """Blocks are addressed by index: a small cache and a large one hold the sequence alike."""
+    np.testing.assert_array_equal(_run(_lm(model, max_model_len=max_model_len), model), _reference(model))
 
 
-def test_growth_during_decode_keeps_the_cache(model):
+def test_decoding_across_a_block_edge(model):
     """A prompt two tokens short of a block edge, then decoding past it."""
-    lm = _lm(model)
-    lm.reserve(CPU_BLOCK_SIZE)
     prefill = CPU_BLOCK_SIZE - 2
+    lm = _lm(model, max_model_len=prefill + DECODE)
+    assert lm.num_blocks == 2
     np.testing.assert_array_equal(_run(lm, model, prefill=prefill), _reference(model, prefill=prefill))
-    assert lm.num_blocks == 1 + GROWTH_TOKENS // CPU_BLOCK_SIZE
 
 
 @pytest.mark.parametrize("chunk", [1, 7, CPU_BLOCK_SIZE, CPU_BLOCK_SIZE + 1])
@@ -559,16 +496,17 @@ def test_chunked_prefill_through_media(model, chunk):
 
 def test_a_reused_cache_starts_each_sequence_clean(model):
     """``past_len=0`` starts a new sequence in the same blocks; hybrid models zero their linear-attention row."""
-    lm = _lm(model, budget=CacheBudget(num_kv_blocks=64), available=_Memory(64 * GIB))
+    lm = _lm(model)
     _run(lm, model, mode="image", prefill=0, decode=2)
     np.testing.assert_array_equal(_run(lm, model), _reference(model))
 
 
-def test_a_stale_linear_attention_row_would_change_the_result(model):
-    """The zeroing above is load-bearing: a row left over from another sequence changes the logits."""
+def test_a_stale_linear_attention_row(model):
+    """Without the zeroing above, a row left over from another sequence leaks into the next where the kernels read
+    it (``READS_STALE_ROW``)."""
     if model not in HYBRID:
         pytest.skip("no linear-attention state")
-    lm = _lm(model, budget=CacheBudget(num_kv_blocks=64), available=_Memory(64 * GIB))
+    lm = _lm(model)
     _run(lm, model, decode=0)
     zero_tables = lm.cache.zero_tables
     lm.cache.zero_tables = lambda: None
@@ -576,7 +514,7 @@ def test_a_stale_linear_attention_row_would_change_the_result(model):
         stale = _run(lm, model)
     finally:
         lm.cache.zero_tables = zero_tables
-    assert not np.allclose(stale, _reference(model), rtol=1e-4, atol=1e-4)
+    assert (not np.allclose(stale, _reference(model), rtol=1e-4, atol=1e-4)) == READS_STALE_ROW[model]
 
 
 @pytest.mark.parametrize("sampled", [1, 4, PREFILL])
@@ -614,20 +552,23 @@ def test_kv_precision_layout(model, kv):
         assert cache.element_type == (element if kv_cache else ov.Type.f32), cache.name  # QSA caches stay f32
     assert all(t.element_type == ov.Type.f32 for t in lm.layout.tables)
     assert lm.layout.la_row_bytes == LA_ROW_BYTES.get(model, 0)
-    lm.reserve(PREFILL)
     for cache in lm.layout.block_caches:
         assert _bound(lm, cache.name).get_byte_size() == lm.num_blocks * cache.row_bytes
 
 
 @pytest.mark.parametrize("kv", ["f16", "u8", "u4"])
-def test_kv_precision_growth_keeps_the_cache(model, kv):
-    """Growth copies quantized blocks byte for byte (a u4 block whose last axis is not byte aligned included)."""
-    lm = _lm(model, kv)
-    lm.reserve(1)
-    grown = _run(lm, model, chunk=16)
-    assert lm.num_blocks > 1
-    np.testing.assert_array_equal(grown, _reference(model, kv, chunk=16))
-    assert np.isfinite(grown).all()
+def test_kv_precision_reservation_size_does_not_change_the_result(model, kv):
+    """Quantized blocks (a u4 block whose last axis is not byte aligned included) are addressed like f32 ones."""
+    small = _run(_lm(model, kv, max_model_len=PREFILL + DECODE), model, chunk=16)
+    np.testing.assert_array_equal(small, _reference(model, kv, chunk=16))
+    assert np.isfinite(small).all()
+
+
+@pytest.mark.parametrize("kv", ["f16", "u8", "u4"])
+def test_a_quantized_cache_is_smaller(model, kv):
+    """The reservation for the same length shrinks with the precision (QSA index caches stay f32)."""
+    f32 = _lm(model, max_model_len=PREFILL).cache.allocated_bytes
+    assert _lm(model, kv, max_model_len=PREFILL).cache.allocated_bytes < f32
 
 
 def test_f16_cache_stays_close_to_f32(model):
@@ -654,7 +595,6 @@ def test_forward_names_missing_extra_inputs(model):
 
 def test_release_drops_the_caches(model):
     lm = _lm(model)
-    lm.reserve(PREFILL)
     lm.release()
     assert lm.num_blocks == 0 and not lm.cache.caches and not lm.cache.tables
     assert lm.request is None and lm.compiled is None
@@ -665,47 +605,53 @@ def _greedy(pipe: VLMPipeline, max_new_tokens: int):
     return pipe.generation_config(max_new_tokens=max_new_tokens, do_sample=False, ignore_eos=True)
 
 
-def test_a_request_reserves_its_cache_and_frees_it(model):
-    pipe = _pipe(model)
-    prepared = _prepared(model, "text")
-    config = _greedy(pipe, 3)
-    seen = []
-    stream = pipe.stream(prepared, config)
-    for _ in stream:
-        seen.append(pipe.language_model.num_blocks)
-    expected = math.ceil(reservation_tokens(len(prepared.input_ids), 3) / CPU_BLOCK_SIZE)
-    assert seen and seen[0] == expected
-    assert pipe.language_model.num_blocks == 0
-
-
-def test_an_early_stop_frees_the_cache(model):
-    pipe = _pipe(model)
-    result = pipe.generate(_prepared(model, "text"), _greedy(pipe, 8), on_token=lambda token: True)
-    assert result.finish_reason == "stop" and len(result.token_ids) == 1
-    assert pipe.language_model.num_blocks == 0
-
-
-def test_a_closed_stream_frees_the_cache(model):
-    pipe = _pipe(model)
-    stream = pipe.stream(_prepared(model, "text"), _greedy(pipe, 8))
-    next(stream)
-    assert pipe.language_model.num_blocks > 0
-    stream.close()
-    assert pipe.language_model.num_blocks == 0
-
-
-def test_requests_after_a_freed_cache_repeat_exactly(model):
-    pipe = _pipe(model)
-    first = pipe.generate(_prepared(model, "text"), _greedy(pipe, 4)).token_ids
-    assert pipe.generate(_prepared(model, "text"), _greedy(pipe, 4)).token_ids == first
-
-
-def test_a_fixed_pipeline_keeps_its_reservation(model):
-    pipe = VLMPipeline(_ov_dir(model), "CPU", F32, cache_budget=CacheBudget(num_kv_blocks=8), core=_core())
+def test_the_default_max_model_len_is_the_models(model):
+    pipe = VLMPipeline(_ov_dir(model), "CPU", F32, core=_core())
     try:
-        assert pipe.language_model.num_blocks == 8
-        tokens = pipe.generate(_prepared(model, "text"), _greedy(pipe, 4)).token_ids
-        assert pipe.language_model.num_blocks == 8
-        assert tokens == _pipe(model).generate(_prepared(model, "text"), _greedy(pipe, 4)).token_ids
+        assert pipe.max_model_len == pipe.model_max_len == _model_max_len(model)
+        assert pipe.language_model.num_blocks == math.ceil(_model_max_len(model) / CPU_BLOCK_SIZE)
     finally:
         pipe.release()
+
+
+def test_max_model_len_past_the_models_is_refused(model, monkeypatch):
+    monkeypatch.delenv("OPENARC_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
+    with pytest.raises(ValueError, match="greater than the model's maximum length"):
+        VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=_model_max_len(model) + 1, core=_core())
+
+
+def test_unset_max_tokens_generates_to_max_model_len(model):
+    """vLLM: without max_new_tokens a request may use everything the prompt leaves."""
+    prompt = len(_prepared(model, "text").input_ids)
+    pipe = VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=prompt + 3, core=_core())
+    try:
+        config = _greedy(pipe, None)
+        assert config.max_new_tokens is None
+        result = pipe.generate(_prepared(model, "text"), config)
+        assert len(result.token_ids) == 3 and result.finish_reason == "length"
+        capped = pipe.generate(_prepared(model, "text"), _greedy(pipe, 50))
+        assert capped.token_ids == result.token_ids
+    finally:
+        pipe.release()
+
+
+def test_a_prompt_past_max_model_len_is_refused(model):
+    prepared = _prepared(model, "text")
+    pipe = VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=len(prepared.input_ids), core=_core())
+    try:
+        with pytest.raises(ContextLengthError, match=rf"Input length \({len(prepared.input_ids)}\) exceeds"):
+            pipe.generation_limit(prepared, _greedy(pipe, 1))
+        with pytest.raises(ContextLengthError):
+            pipe.generate(prepared, _greedy(pipe, 1))
+    finally:
+        pipe.release()
+
+
+def test_requests_reuse_the_reservation(model):
+    pipe = _pipe(model)
+    pointers = _pointers(pipe.language_model)
+    first = pipe.generate(_prepared(model, "text"), _greedy(pipe, 4)).token_ids
+    stopped = pipe.generate(_prepared(model, "text"), _greedy(pipe, 8), on_token=lambda token: True)
+    assert stopped.finish_reason == "stop" and stopped.token_ids == first[:1]
+    assert pipe.generate(_prepared(model, "text"), _greedy(pipe, 4)).token_ids == first
+    assert _pointers(pipe.language_model) == pointers

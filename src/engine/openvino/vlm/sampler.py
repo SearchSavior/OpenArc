@@ -16,7 +16,7 @@ import numpy as np
 
 @dataclass
 class GenerationConfig:
-    max_new_tokens: int = 512
+    max_new_tokens: Optional[int] = None  # None: up to max_model_len
     min_new_tokens: int = 0
     do_sample: bool = False
     temperature: float = 1.0

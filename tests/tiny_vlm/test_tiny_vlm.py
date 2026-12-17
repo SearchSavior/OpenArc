@@ -18,8 +18,10 @@ after 5.15), and the IR follows its exporter. Tests skip when a fixture or venv 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -62,7 +64,11 @@ def _ov_dir(model: str) -> Path:
 def _pipeline(model: str, **kwargs) -> VLMPipeline:
     key = (model, tuple(sorted(kwargs.items())))
     if key not in _PIPELINES:
-        _PIPELINES[key] = VLMPipeline(_ov_dir(model), "CPU", F32, **kwargs)
+        # 4096 tokens, not the tiny config's own limit: these pipelines stay loaded together, and some tiny configs
+        # declare fewer tokens (512) than a sliced-image prompt holds, which torch runs regardless.
+        kwargs.setdefault("max_model_len", 4096)
+        with mock.patch.dict(os.environ, {"OPENARC_ALLOW_LONG_MAX_MODEL_LEN": "1"}):
+            _PIPELINES[key] = VLMPipeline(_ov_dir(model), "CPU", F32, **kwargs)
     return _PIPELINES[key]
 
 
@@ -160,7 +166,7 @@ def test_parity_with_hf_temporal_groups(model, tmp_path):
 
 @pytest.mark.parametrize("model", list(TINY_MODELS))
 def test_chunked_prefill_and_cache_growth_match_one_shot(model):
-    """7-token prefill chunks (the cache grows on demand between them) give the one-shot result."""
+    """7-token prefill chunks give the one-shot result."""
     mode = MODES[model][-1]
     whole = _pipeline(model)
     _, inputs = _inputs(whole, mode)

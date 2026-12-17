@@ -17,7 +17,7 @@ from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.pipeline import GenerationResult, PerfMetrics
 from src.engine.openvino.vlm.postprocess.parser import OutputFormat
 from src.engine.openvino.vlm.text.vocab import Vocab
-from src.engine.openvino.vlm.kv_cache import CacheBudget
+from src.engine.openvino.vlm.kv_cache import ContextLengthError, generation_limit
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
 from src.engine.openvino.vlm.text.tokenizer import Tokenizer
 from src.engine.openvino.vlm.sampler import GenerationConfig
@@ -107,8 +107,9 @@ class StubPipeline:
 
     model_type = "qwen3_vl"
 
-    def __init__(self, tokens, fail=None, finish="length", gate=False):
+    def __init__(self, tokens, fail=None, finish="length", gate=False, max_model_len=64):
         self.tokens = tokens
+        self.max_model_len = max_model_len
         self.fail = fail
         self.finish = finish
         self.cancelled = False
@@ -137,6 +138,9 @@ class StubPipeline:
                 setattr(config, key, value)
         return config
 
+    def generation_limit(self, prepared, config):
+        return generation_limit(len(prepared.input_ids), config.max_new_tokens, self.max_model_len)
+
     def generate(self, prepared, config, on_token=None):
         self.seen["generate"] = (prepared, config)
         if self.fail is not None:
@@ -163,10 +167,10 @@ class StubPipeline:
         self.released = True
 
 
-def _engine(tokens=(1, 2, 3), fail=None, finish="length", gate=False):
+def _engine(tokens=(1, 2, 3), fail=None, finish="length", gate=False, max_model_len=64):
     load = ModelLoadConfig(model_path="/x", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="CPU")
     engine = OV_VLM(load)
-    engine.pipeline = StubPipeline(list(tokens), fail, finish, gate)
+    engine.pipeline = StubPipeline(list(tokens), fail, finish, gate, max_model_len)
     engine.output_format = OutputFormat(engine.pipeline.tokenizer, StubVocab, "qwen3_vl")
     return engine
 
@@ -271,7 +275,9 @@ def test_openvino_vlm_route_is_registered():
     assert MODEL_CLASS_REGISTRY[(EngineType.OV_GENAI, ModelType.VLM)] == "src.engine.ov_genai.vlm.OVGenAI_VLM"
 
 
-@pytest.mark.parametrize("error", [VisionInputError("bad image"), ResponseFormatError("bad format")])
+@pytest.mark.parametrize(
+    "error", [VisionInputError("bad image"), ContextLengthError("Input length (9) exceeds model's maximum context length (8)."), ResponseFormatError("bad format")]
+)
 def test_bad_vlm_request_fails_the_request_not_the_model(error):
     engine = _engine(fail=error)
 
@@ -296,14 +302,15 @@ def test_runtime_failure_still_marks_inference_error():
     assert isinstance(done.error, RuntimeError) and done.request_error is None
 
 
-def _load_with_scheduler(monkeypatch, scheduler_config):
+def _load(monkeypatch, scheduler_config=None, **fields):
     created = {}
 
     class FakePipeline:
         model_type = "qwen3_vl"
+        max_model_len = 1234
 
-        def __init__(self, path, device, properties, prefill_chunk=None, cache_budget=None):
-            created.update(path=path, device=device, properties=properties, prefill_chunk=prefill_chunk, cache_budget=cache_budget)
+        def __init__(self, path, device, properties, prefill_chunk=None, max_model_len=None):
+            created.update(path=path, device=device, properties=properties, prefill_chunk=prefill_chunk, max_model_len=max_model_len)
             self.tokenizer = "tok"
             self.preprocessor = SimpleNamespace(vocab="vocab")
 
@@ -311,37 +318,52 @@ def _load_with_scheduler(monkeypatch, scheduler_config):
     monkeypatch.setattr(engine_module, "OutputFormat", lambda tokenizer, vocab, model_type: ("format", tokenizer, vocab, model_type))
     load = ModelLoadConfig(
         model_path="/m", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="GPU",
-        runtime_config={"KV_CACHE_PRECISION": "u8"}, cache_dir="/cache", scheduler_config=scheduler_config,
+        runtime_config={"KV_CACHE_PRECISION": "u8"}, cache_dir="/cache", scheduler_config=scheduler_config, **fields,
     )
     engine = OV_VLM(load)
     engine.load_model(load)
     return engine, created
 
 
-def test_load_model_maps_scheduler_settings(monkeypatch):
-    engine, created = _load_with_scheduler(monkeypatch, {"max_num_batched_tokens": 256, "num_kv_blocks": 10, "cache_size": 3})
+def test_load_model_maps_settings(monkeypatch):
+    engine, created = _load(monkeypatch, {"max_num_batched_tokens": 256}, max_model_len="32k")
     assert created == {
         "path": "/m", "device": "GPU", "properties": {"KV_CACHE_PRECISION": "u8", "CACHE_DIR": "/cache"},
-        "prefill_chunk": 256, "cache_budget": CacheBudget(cache_size=3, num_kv_blocks=10),
+        "prefill_chunk": 256, "max_model_len": "32k",
     }
     assert engine.output_format == ("format", "tok", "vocab", "qwen3_vl")
 
 
-@pytest.mark.parametrize(
-    "scheduler_config, budget",
-    [(None, CacheBudget()), ({}, CacheBudget()), ({"cache_size": 2}, CacheBudget(cache_size=2)), ({"num_kv_blocks": 7}, CacheBudget(num_kv_blocks=7))],
-)
-def test_scheduler_config_becomes_the_cache_budget(monkeypatch, scheduler_config, budget):
-    _, created = _load_with_scheduler(monkeypatch, scheduler_config)
-    assert created["cache_budget"] == budget
-    assert created["cache_budget"].fixed == (budget != CacheBudget())
+@pytest.mark.parametrize("value", [None, 4096, "32k", "auto", -1])
+def test_max_model_len_reaches_the_pipeline(monkeypatch, value):
+    _, created = _load(monkeypatch, max_model_len=value)
+    assert created["max_model_len"] == value
 
 
 def test_unsupported_scheduler_knobs_are_reported(monkeypatch, caplog):
+    """The cache is sized by max_model_len; GenAI's pool knobs mean nothing here."""
     with caplog.at_level("WARNING"):
-        _load_with_scheduler(monkeypatch, {"enable_prefix_caching": True, "max_num_seqs": 4})
-    text = caplog.text
-    assert "enable_prefix_caching is not supported" in text and "max_num_seqs is not supported" in text
+        _load(monkeypatch, {"cache_size": 3, "num_kv_blocks": 10, "enable_prefix_caching": True, "max_num_seqs": 4})
+    for knob in ("cache_size", "num_kv_blocks", "enable_prefix_caching", "max_num_seqs"):
+        assert f"scheduler_config.{knob} is not supported" in caplog.text
+
+
+def test_unset_max_tokens_takes_what_the_context_leaves():
+    """vLLM: a request without max_tokens may generate up to max_model_len - prompt; the contract's own default
+    (16384) is not a request."""
+    engine = _engine()
+    assert engine.create_generation_config(OVGenAI_GenConfig(messages=[{"role": "user", "content": "hi"}])).max_new_tokens is None
+    asked = OVGenAI_GenConfig(messages=[{"role": "user", "content": "hi"}], max_tokens=7)
+    assert engine.create_generation_config(asked).max_new_tokens == 7
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_prompt_past_max_model_len_is_refused_before_generation(stream):
+    engine = _engine(max_model_len=5)
+    config = OVGenAI_GenConfig(input_ids=[1, 2, 3, 4, 5], stream=stream)
+    with pytest.raises(ContextLengthError, match=r"Input length \(5\) exceeds model's maximum context length \(5\)"):
+        asyncio.run(_collect(engine.generate_type(config)))
+    assert "generate" not in engine.pipeline.seen
 
 
 def test_worker_keeps_the_engine_parsed_message():

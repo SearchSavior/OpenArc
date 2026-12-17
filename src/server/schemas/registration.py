@@ -144,6 +144,26 @@ class ModelLoadConfig(BaseModel):
         When unset, /chat/completions requests containing tools are rejected
         with 400.""",
     )
+    max_model_len: Optional[Union[int, str]] = Field(
+        default=None,
+        description="""
+        Model context length: prompt + generated tokens of one request (vLLM's
+        ``max_model_len``). openvino VLM engine only; other engines ignore it.
+
+        The KV cache for this many tokens is reserved once, when the model loads,
+        and the load fails if it does not fit in free device memory (the error
+        names the length that would). Requests never allocate: a prompt that does
+        not fit is refused, and max_tokens is capped at what is left (all of it
+        when the request sets none). Values:
+        - unset: the model's own limit (smallest of max_position_embeddings and
+          the other length keys in its config.json, times a RoPE scaling factor
+          that extends it).
+        - an integer, or ``"32k"`` (x1000) / ``"32K"`` (x1024) / ``"1M"``: at most
+          the model's limit (set OPENARC_ALLOW_LONG_MAX_MODEL_LEN=1 to go past it).
+        - ``"auto"`` or ``-1``: the model's limit, or the longest that fits in
+          free memory.
+        """,
+    )
     context_window: Optional[Union[int, str]] = Field(
         default=None,
         description="""

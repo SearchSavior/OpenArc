@@ -26,7 +26,6 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 from PIL import Image
 
 from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.kv_cache import CacheBudget
 from src.engine.openvino.vlm.pipeline import PerfMetrics, VLMPipeline
 from src.engine.openvino.vlm.postprocess.parser import OutputFormat, OutputParser
 from src.engine.openvino.vlm.preprocess.media import Video
@@ -122,16 +121,12 @@ class OV_VLM:
         if loader.cache_dir:
             properties["CACHE_DIR"] = loader.cache_dir
         scheduler = loader.scheduler_config
-        # max_num_batched_tokens bounds one prefill step. num_kv_blocks / cache_size (GiB) reserve the paged KV
-        # cache at load, as GenAI's scheduler does; neither leaves it dynamic (sized per request, freed after).
+        # max_num_batched_tokens bounds one prefill step. The cache is sized by max_model_len, once, at load.
         prefill_chunk = getattr(scheduler, "max_num_batched_tokens", None) if scheduler is not None else None
-        budget = CacheBudget(
-            cache_size=int(getattr(scheduler, "cache_size", None) or 0),
-            num_kv_blocks=int(getattr(scheduler, "num_kv_blocks", None) or 0),
-        )
-        for knob in ("enable_prefix_caching", "use_cache_eviction", "use_sparse_attention", "num_linear_attention_blocks", "max_num_seqs"):
+        unsupported = ("cache_size", "num_kv_blocks", "enable_prefix_caching", "use_cache_eviction", "use_sparse_attention", "num_linear_attention_blocks", "max_num_seqs")
+        for knob in unsupported:
             if scheduler is not None and getattr(scheduler, knob, None):
-                logger.warning(f"[{loader.model_name}] scheduler_config.{knob} is not supported by the openvino VLM engine; ignoring it")
+                logger.warning(f"[{loader.model_name}] scheduler_config.{knob} is not supported by the openvino VLM engine; ignoring it (the cache is sized by max_model_len)")
         logger.info(f"[{loader.model_name}] loading openvino VLM on {loader.device} with {properties}")
         start = time.perf_counter()
         self.pipeline = VLMPipeline(
@@ -139,11 +134,11 @@ class OV_VLM:
             loader.device,
             properties,
             prefill_chunk=prefill_chunk,
-            cache_budget=budget,
+            max_model_len=loader.max_model_len,
         )
         self.output_format = OutputFormat(self.pipeline.tokenizer, self.pipeline.preprocessor.vocab, self.pipeline.model_type)
         self.load_time_s = time.perf_counter() - start
-        logger.info(f"[{loader.model_name}] loaded ({self.pipeline.model_type})")
+        logger.info(f"[{loader.model_name}] loaded ({self.pipeline.model_type}, max_model_len={self.pipeline.max_model_len})")
 
     async def unload_model(self, registry, model_name: str) -> bool:
         removed = await registry.register_unload(model_name)
@@ -171,7 +166,8 @@ class OV_VLM:
         if structured_output_kwargs(config.response_format) is not None:
             raise ResponseFormatError("response_format json_object/json_schema is not supported by the openvino VLM engine yet")
         overrides: Dict[str, Any] = {
-            "max_new_tokens": config.max_tokens,
+            # Unset: everything max_model_len leaves after the prompt (vLLM); the contract's default is not a request.
+            "max_new_tokens": config.max_tokens if "max_tokens" in config.model_fields_set else None,
             "temperature": config.temperature,
             "top_k": config.top_k,
             "top_p": config.top_p,
@@ -211,6 +207,7 @@ class OV_VLM:
     async def generate_text(self, gen_config: OVGenAI_GenConfig) -> AsyncIterator[Dict[str, Any]]:
         config = self.create_generation_config(gen_config)
         prepared = await asyncio.to_thread(self.prepare_inputs, gen_config)
+        self.pipeline.generation_limit(prepared, config)  # refuse a prompt that does not fit before anything runs
         parser = self.output_parser(gen_config, prepared)
         self._active_request_id = gen_config.request_id
         try:
@@ -225,6 +222,7 @@ class OV_VLM:
     async def generate_stream(self, gen_config: OVGenAI_GenConfig) -> AsyncIterator[Dict[str, Any]]:
         config = self.create_generation_config(gen_config)
         prepared = await asyncio.to_thread(self.prepare_inputs, gen_config)
+        self.pipeline.generation_limit(prepared, config)
         parser = self.output_parser(gen_config, prepared)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()

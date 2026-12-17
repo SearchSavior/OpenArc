@@ -94,4 +94,7 @@ addopts = "-ra --strict-markers --strict-config"
 testpaths = [
     "tests/unit"
 ]
+markers = [
+    "gpu: needs an OpenVINO GPU device (skipped without one); run with -m gpu",
+]
 

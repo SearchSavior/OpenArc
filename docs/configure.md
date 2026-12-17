@@ -10,6 +10,7 @@ There are a few different blocks in a models config that accept different parame
 - model_type: llm, vlm, whisper, kokoro, emb, rerank, qwen3_tts_*, diffusion
 - device: device for this model
 - tool_call_parser: gemma4, qwen35, hermes
+- max_model_len: openvino VLM engine only; see [max_model_len](#max_model_len)
 
 ### scheduler_config
 
@@ -161,9 +162,37 @@ openarc add \
   --device GPU
 ```
 
-- `--runtime-config` properties apply to every IR, for example `{"KV_CACHE_PRECISION": "u8"}`.
-- Scheduler settings: `max_num_batched_tokens` sets the prefill chunk size, and `num_kv_blocks` caps the paged KV cache.
-- The cache starts small and grows on demand.
+- `--runtime-config` properties apply to every IR, for example `{"KV_CACHE_PRECISION": "u8"}`. On CPU, `u8` and `u4`
+  caches take about a quarter and a sixth of the `f32` memory.
+- `scheduler_config.max_num_batched_tokens` sets the prefill chunk size. The other scheduler keys (`cache_size`,
+  `num_kv_blocks`, prefix caching, eviction, `max_num_seqs`) are ignored with a warning: this engine runs one request
+  at a time and sizes its cache with `max_model_len`.
+
+#### max_model_len
+
+`max_model_len` is the most tokens one request may hold, prompt and generated tokens together, as in vLLM.
+
+- The KV cache for `max_model_len` tokens is reserved once, when the model loads, and kept until it unloads.
+  Requests never allocate cache memory.
+- If that cache does not fit in the device's free memory (host `MemAvailable` on CPU, unallocated device memory on
+  GPU, after the model is compiled), the load fails and the error names the longest length that would fit.
+- A prompt with `max_model_len` tokens or more is refused with HTTP 400; the model stays loaded.
+- `max_tokens` is capped at `max_model_len` minus the prompt. A request that sets no `max_tokens` may generate all of
+  that.
+
+| Value | Meaning |
+| --- | --- |
+| unset | The model's own limit: the smallest of `max_position_embeddings` and the other length keys in `config.json` (`text_config` for multimodal models), times a RoPE scaling `factor` that extends it. |
+| `32768`, `32k`, `32K`, `1M` | That many tokens: lowercase suffixes are decimal (`32k` = 32000), uppercase binary (`32K` = 32768). At most the model's own limit; set `OPENARC_ALLOW_LONG_MAX_MODEL_LEN=1` to go past it. |
+| `auto` or `-1` | The model's own limit, or the longest that fits in free memory. |
+
+The model's own limit is usually far more than a desktop GPU holds (262144 tokens for Qwen3.5 and Qwen3-VL), so set
+`max_model_len` or `auto` for those, or quantize the cache.
+
+```
+openarc add --model-name qwen3-vl-2b --model-path /mnt/models/Qwen3-VL-2B-ov \
+  --engine openvino --model-type vlm --device GPU --max-model-len 32K
+```
 
 A video is sent as already-sampled frames:
 
@@ -183,7 +212,9 @@ Not supported on this engine yet:
 Tests: `tests/unit/test_openvino_vlm_hub_*` check preprocessing and output parsing on each supported checkpoint's
 Hub JSON files (no weights, transformers or OpenVINO). `tests/integration/test_openvino_vlm_hf_processor_integration.py`
 holds the prompt text, token ids and pixels to the latest transformers processors. `tests/tiny_vlm` runs tiny exports
-end to end on CPU against the Hugging Face torch models.
+end to end on CPU against the Hugging Face torch models; `tests/tiny_vlm/test_paged_runtime.py` checks the
+paged-attention transformation, the cache layout and the load-time reservation on every tiny export, and
+`test_paged_runtime_gpu.py` does the same on an Intel GPU (`pytest -m gpu`, skipped without one).
 
 ### Kokoro
 
