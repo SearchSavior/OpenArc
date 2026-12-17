@@ -5,7 +5,8 @@ Same surface as ``src.engine.ov_genai.vlm.OVGenAI_VLM`` (``load_model`` / ``gene
 
 * inputs: chat messages are rendered with the model's own chat template and preprocessed on CPU by the
   architecture's ``Preprocessor`` (no transformers); ``input_ids`` requests are taken as-is;
-* outputs: generated ids are cut into OpenAI buckets by the architecture's token-role ``OutputParser``. Streaming
+* outputs: generated ids are cut into OpenAI buckets by the architecture's ``OutputParser``, on the ids of its
+  ``Vocab`` enum and before any detokenization; only the text inside a bucket is decoded. Streaming
   yields ``{"chat_delta": [...]}`` items (``reasoning_content`` / ``content`` / ``tool_calls`` deltas); a
   non-streaming request yields ``{"message": {...}, "finish_reason": ...}``. Both end with the metrics dict.
   ``tool_call_parser`` is not used: the format is known from the architecture.
@@ -20,7 +21,7 @@ import logging
 import threading
 import time
 from io import BytesIO
-from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image
 
@@ -140,7 +141,7 @@ class OV_VLM:
         if num_kv_blocks:
             lm = self.pipeline.language_model
             lm.max_cache_tokens = int(num_kv_blocks) * lm.block_size
-        self.output_format = OutputFormat(self.pipeline.tokenizer, self.pipeline.model_type)
+        self.output_format = OutputFormat(self.pipeline.tokenizer, self.pipeline.preprocessor.vocab, self.pipeline.model_type)
         self.load_time_s = time.perf_counter() - start
         logger.info(f"[{loader.model_name}] loaded ({self.pipeline.model_type})")
 
@@ -178,6 +179,8 @@ class OV_VLM:
             "frequency_penalty": config.frequency_penalty or None,
             "presence_penalty": config.presence_penalty or None,
             "rng_seed": config.seed or None,
+            # The format's turn-ending ids, by id: added to generation_config.json's stops.
+            "stop_token_ids": self.output_format.stop_token_ids,
         }
         generation = self.pipeline.generation_config(**overrides)
         # OpenAI semantics: temperature 0 is greedy.

@@ -1,4 +1,4 @@
-"""VLM preprocessing from Hub files alone: chat template, token roles, media expansion and the ``PreparedPrompt``.
+"""VLM preprocessing from Hub files alone: chat template, vocab id enums, media expansion and the ``PreparedPrompt``.
 
 Runs on the JSON / template files of the tiny checkpoints (``vlm_hub``), with no weights, transformers, torch or
 OpenVINO. Three kinds of checks:
@@ -21,6 +21,7 @@ import json
 import subprocess
 import sys
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict
 
@@ -34,14 +35,15 @@ if __package__ in (None, ""):
 from vlm_hub import CASES, TINY_MODELS, case_id, hub_dir, prepare, preprocessor  # noqa: E402
 
 from src.engine.openvino.vlm.errors import VisionInputError  # noqa: E402
-from src.engine.openvino.vlm.postprocess.parser import parser_class  # noqa: E402
 from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION_RESAMPLER  # noqa: E402
+from src.engine.openvino.vlm.text import chat_template  # noqa: E402
 from src.engine.openvino.vlm.text.chat_template import MARK_END, MARK_START  # noqa: E402
-from src.engine.openvino.vlm.text.roles import RoleTable, TokenRole  # noqa: E402
 
 GOLDEN = Path(__file__).with_name("golden") / "openvino_vlm_hub_preprocess.json"
+#: The date templates render with ``strftime_now`` (Muse Glimmer writes it): the snapshot must not depend on today.
+GOLDEN_NOW = datetime(2026, 1, 1, 12, 0, 0)
 FLOAT_RTOL = 1e-5
-PLACEHOLDER_ROLES = (TokenRole.IMAGE_PAD, TokenRole.VIDEO_PAD, TokenRole.UNK)
+PLACEHOLDERS = ("IMAGE_PAD", "VIDEO_PAD", "UNK")
 CASE_IDS = [case_id(*case) for case in CASES]
 MODELS = list(TINY_MODELS)
 
@@ -114,6 +116,13 @@ def build_golden() -> Dict[str, Any]:
     return {case_id(*case): snapshot(prepare(*case)) for case in CASES}
 
 
+@pytest.fixture(scope="module", autouse=True)
+def fixed_clock():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(chat_template, "clock", lambda: GOLDEN_NOW)
+        yield
+
+
 @pytest.fixture(scope="module")
 def golden() -> Dict[str, Any]:
     if not GOLDEN.exists():
@@ -123,20 +132,19 @@ def golden() -> Dict[str, Any]:
 
 # ================================================================================================ helpers
 def _placeholder_ids(pre) -> set:
-    return {pre.roles.get(role) for role in PLACEHOLDER_ROLES} - {None}
+    return set(pre.vocab.ids(PLACEHOLDERS))
 
 
-def _role_tokens(pre) -> set:
-    """Every token a preprocessor or the model's output parser registers by role."""
-    model_type = pre.config["model_type"]
-    tokens = {pre.roles.token(role) for role in TokenRole if role in pre.roles}
-    parser_roles = RoleTable.resolve(pre.tokenizer, parser_class(model_type).role_specs)
-    tokens |= {parser_roles.token(role) for role in TokenRole if role in parser_roles}
-    return tokens
+def _vocab_tokens(pre, names=None) -> set:
+    """Spellings of the architecture's vocab members that are added tokens (placeholders, reasoning / tool-call /
+    channel / header boundaries): the ones a user could type to forge a boundary. Plain-vocabulary members such as
+    newlines or Muse's " to" are ordinary text and left out."""
+    members = pre.vocab if names is None else [m for m in (pre.vocab.get(n) for n in names) if m is not None]
+    return {m.text for m in members if m.text in pre.tokenizer.added_tokens and not m.text.isspace()}
 
 
 def _control_ids(pre, ids) -> Counter:
-    control = {pre.tokenizer.token_to_id(t) for t in set(pre.template.control_tokens) | _role_tokens(pre)}
+    control = {pre.tokenizer.token_to_id(t) for t in set(pre.template.control_tokens) | _vocab_tokens(pre)}
     return Counter(int(i) for i in ids if int(i) in control)
 
 
@@ -162,7 +170,7 @@ def test_preprocessing_imports_no_inference_stack():
         "    pre = load_preprocessor(path)\n"
         "    messages, images, _, _, _ = media.request('image')\n"
         "    pre(messages, images=images)\n"
-        "    OutputFormat(pre.tokenizer, pre.config['model_type']).parser()\n"
+        "    OutputFormat(pre.tokenizer, pre.vocab, pre.config['model_type']).parser()\n"
         "loaded = {m for m, v in sys.modules.items() if v is not None}\n"
         "bad = sorted(m for m in loaded if m.split('.')[0] in ('transformers', 'torch', 'torchvision', 'openvino', 'openvino_genai'))\n"
         "assert not bad, bad\n"
@@ -281,10 +289,10 @@ def test_media_count_mismatch_is_rejected(model):
 # ================================================================================================ injection
 @pytest.mark.parametrize("model", MODELS)
 def test_control_token_text_in_user_content_stays_text(model):
-    """Control and role tokens written in a user message are encoded as text: they add none of their ids, expand no
+    """Control tokens and vocab boundary tokens written in a user message are encoded as text: they add none of their ids, expand no
     media and still read back verbatim. (The template's own tokens keep their ids.)"""
     pre = preprocessor(model)
-    tokens = sorted(set(pre.template.control_tokens) | _role_tokens(pre))
+    tokens = sorted(set(pre.template.control_tokens) | _vocab_tokens(pre))
     injected = pre(_user("a " + " ".join(tokens) + " b"))
     baseline = pre(_user("a x b"))
     assert _control_ids(pre, injected.input_ids) == _control_ids(pre, baseline.input_ids)
@@ -299,7 +307,7 @@ def test_placeholder_text_next_to_real_media_is_not_expanded(model):
     pre = preprocessor(model)
     messages, images, _ = _image_request(model)
     clean = pre(messages, images=images)
-    tokens = sorted(pre.roles.token(r) for r in PLACEHOLDER_ROLES + (TokenRole.IMAGE_START, TokenRole.VISION_START) if r in pre.roles)
+    tokens = sorted(_vocab_tokens(pre, PLACEHOLDERS + ("IMAGE_START", "VISION_START")))
     for item in messages[0]["content"]:
         if item["type"] == "text":
             item["text"] = " ".join(tokens) + " " + item["text"]
@@ -313,7 +321,7 @@ def test_placeholder_text_next_to_real_media_is_not_expanded(model):
 def test_history_markers_are_text(model):
     """Reasoning and tool-call markers inside earlier messages' text are encoded as text."""
     pre = preprocessor(model)
-    tokens = sorted(_role_tokens(pre))
+    tokens = sorted(_vocab_tokens(pre))
     spelled = " ".join(tokens)
     history = [
         {"role": "user", "content": f"q {spelled}"},
@@ -348,6 +356,7 @@ def _image_request(model: str):
 if __name__ == "__main__":
     if sys.argv[1:] != ["--update"]:
         raise SystemExit(f"usage: python {sys.argv[0]} --update")
+    chat_template.clock = lambda: GOLDEN_NOW
     GOLDEN.parent.mkdir(parents=True, exist_ok=True)
     GOLDEN.write_text(json.dumps(build_golden(), indent=1, sort_keys=True) + "\n")
     print(f"wrote {len(CASES)} cases to {GOLDEN}")

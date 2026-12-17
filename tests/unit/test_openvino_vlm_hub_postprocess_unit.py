@@ -3,7 +3,8 @@ content, a tool call), and the parser must read the template's token ids back in
 
 The generated ids are what the template renders for the assistant message after the generation prompt, cut at the
 model's stop tokens: the exact sequence a model trained on that template emits. The reasoning and content carry
-``<tool_call>`` / ``<think>`` written as text, which must stay text (the boundaries are role-token ids, never text;
+``<tool_call>`` / ``<think>`` written as text, which must stay text (the boundaries are the ids of the architecture's
+``Vocab`` enum, never text;
 vLLM's ``tests/parser/engine`` holds its parsers to the same rule).
 """
 
@@ -22,7 +23,6 @@ from vlm_hub import TINY_MODELS, hub_dir, preprocessor  # noqa: E402
 
 from src.engine.openvino.vlm.postprocess.parser import CONTENT, REASONING, OutputFormat  # noqa: E402
 from src.engine.openvino.vlm.sampler import GenerationConfig  # noqa: E402
-from src.engine.openvino.vlm.text.roles import TokenRole  # noqa: E402
 
 MODELS = list(TINY_MODELS)
 TOOLS = [
@@ -57,12 +57,19 @@ def _takes_tools(model: str) -> bool:
 
 def _format(model: str) -> OutputFormat:
     pre = preprocessor(model)
-    return OutputFormat(pre.tokenizer, pre.config["model_type"])
+    return OutputFormat(pre.tokenizer, pre.vocab, pre.config["model_type"])
+
+
+def _boundaries(model: str) -> Dict[int, str]:
+    """Id -> name of the vocab members that are added tokens: the boundaries a model cannot produce as text.
+    (Plain-vocabulary members such as newlines, or Muse Glimmer's " to", are ordinary text too.)"""
+    pre = preprocessor(model)
+    return {int(m): m.name for m in pre.vocab if m.text in pre.tokenizer.added_tokens and not m.text.isspace()}
 
 
 def _stop_ids(model: str) -> set:
     pre = preprocessor(model)
-    stops = set(GenerationConfig.from_model_dir(hub_dir(model)).stop_token_ids)
+    stops = set(GenerationConfig.from_model_dir(hub_dir(model)).stop_token_ids) | _format(model).stop_token_ids
     eos = pre.tokenizer.special_id("eos_token")
     return stops | ({eos} if eos is not None else set())
 
@@ -107,6 +114,21 @@ def _renders(model: str, text: str) -> bool:
     return text in pre.render(USER + [ASSISTANT], tools=TOOLS if _takes_tools(model) else None, add_generation_prompt=False).visible
 
 
+def _expected(model: str, text: str, generated: List[int]) -> Any:
+    """What the parser must return for ``text`` of ``ASSISTANT``'s turn (``None`` if the template drops it).
+
+    Buckets are cut on ids only, so a template newline the vocabulary fuses into the text's last token stays in the
+    text: Qwen2's vocabulary spells ``".\n"`` as one token (624), and Hermes templates write ``"\n<tool_call>"``
+    after the content (``"\n</think>"`` after the reasoning). A newline the vocabulary keeps as its own token (a ``NEWLINE`` / ``DOUBLE_NEWLINE`` member)
+    is framing and is dropped."""
+    if not _renders(model, text):
+        return None
+    pre = preprocessor(model)
+    fused = pre.tokenizer.encode_plain(text + "\n")[-1]
+    framing = set(pre.vocab.ids(("NEWLINE", "DOUBLE_NEWLINE")))
+    return text + "\n" if fused not in framing and fused in generated else text
+
+
 # ================================================================================================ round trip
 @pytest.mark.parametrize("model", MODELS)
 def test_template_turn_parses_back(model):
@@ -114,11 +136,8 @@ def test_template_turn_parses_back(model):
     parser, _ = _parse(model, prompt, generated, stopped)
     message = parser.message()
     assert message["role"] == "assistant"
-    assert message["content"] == (CONTENT_TEXT if _renders(model, CONTENT_TEXT) else None)
-    if _renders(model, REASONING_TEXT):
-        assert message.get("reasoning_content") == REASONING_TEXT
-    else:
-        assert "reasoning_content" not in message
+    assert message["content"] == _expected(model, CONTENT_TEXT, generated)
+    assert message.get("reasoning_content") == _expected(model, REASONING_TEXT, generated)
     if _takes_tools(model):
         assert _calls(message) == [("get_weather", ARGUMENTS)]
         call = message["tool_calls"][0]
@@ -167,31 +186,29 @@ def test_plain_answer_is_content(model):
 @pytest.mark.parametrize("model", [m for m in MODELS if m != "minicpmv"])
 def test_tool_call_cut_by_the_token_limit_is_content(model):
     """A tool call the token limit cuts off is not emitted; its raw text comes back as content."""
-    fmt = _format(model)
+    boundaries = _boundaries(model)
     prompt, generated, _ = _turn(model, ASSISTANT)
-    open_roles = {TokenRole.TOOL_CALL_OPEN, TokenRole.HEADER_START}
-    opens = [i for i, t in enumerate(generated) if fmt.roles.role_of(t) in open_roles]
+    opens = [i for i, t in enumerate(generated) if boundaries.get(t) in ("TOOL_CALL_OPEN", "HEADER_START")]
     assert opens, "the template wrote no tool-call boundary"
     cut = generated[: (opens[-1] + len(generated)) // 2]
     parser, _ = _parse(model, prompt, cut, stopped=False)
     message = parser.message()
     assert "tool_calls" not in message and parser.finish_reason == "stop"
     # The raw text after the last boundary (Muse Glimmer's header is routing, not text: only the body falls back).
-    last = max(i for i, t in enumerate(cut) if fmt.roles.role_of(t) is not None)
+    last = max(i for i, t in enumerate(cut) if t in boundaries)
     raw = preprocessor(model).tokenizer.decode(cut[last + 1 :], skip_special_tokens=False).strip()
     assert raw and raw in (message["content"] or "")
 
 
 # ================================================================================================ injection
 @pytest.mark.parametrize("model", MODELS)
-def test_role_token_text_generated_as_pieces_stays_text(model):
+def test_boundary_token_text_generated_as_pieces_stays_text(model):
     """A model spelling every boundary token as ordinary text (several pieces) opens no bucket."""
-    fmt = _format(model)
     pre = preprocessor(model)
-    tokens = {fmt.roles.token(role) for role in TokenRole if role in fmt.roles}
+    tokens = {pre.vocab.of(i).text for i in _boundaries(model)}
     spelled = " ".join(sorted(tokens | {"<think>", "</think>", "<tool_call>", "</tool_call>"}))
     pieces = pre.tokenizer.encode_plain(spelled)
-    assert not any(fmt.roles.role_of(t) for t in pieces)
+    assert not set(pieces) & set(_boundaries(model))
     prompt, _, _ = _turn(model, {"role": "assistant", "content": "x"})
     parser, _ = _parse(model, prompt, pieces, stopped=True)
     message = parser.message()

@@ -11,8 +11,8 @@ Flow of ``__call__``:
 2. ``expand``: the architecture processes the media into pixels and replaces each media placeholder the template
    wrote with the exact token run of that image or video.
 3. ``encode``: the expanded prompt is tokenized; marked spans become plain text.
-4. ``plan``: the architecture finds the media runs in the ids by token role and builds the vision jobs, position ids
-   and other language-model inputs.
+4. ``plan``: the architecture finds the media runs in the ids by its token-id enum (``text.vocab``) and builds the
+   vision jobs, position ids and other language-model inputs.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple, Type
 
 import numpy as np
 
@@ -28,8 +28,8 @@ from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.preprocess.media import Video, to_rgb
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
 from src.engine.openvino.vlm.text.chat_template import MARK_END, MARK_START, ChatTemplate, RenderedPrompt
-from src.engine.openvino.vlm.text.roles import RoleSpec, RoleTable, TokenRole
 from src.engine.openvino.vlm.text.tokenizer import Tokenizer
+from src.engine.openvino.vlm.text.vocab import Vocab, load_vocab
 
 _UNMARKED = f"(?<!{MARK_START})"
 
@@ -71,14 +71,12 @@ def split_positions(positions: np.ndarray, counts: Sequence[int], what: str) -> 
 
 
 class Preprocessor:
-    """Base class; subclasses set ``model_types`` / ``role_specs`` and implement ``expand`` and ``plan``."""
+    """Base class; subclasses set ``model_types`` and implement ``expand`` and ``plan``. ``self.vocab`` is the
+    checkpoint's token-id enum, verified against its tokenizer when it loads."""
 
     model_types: ClassVar[Tuple[str, ...]] = ()
-    role_specs: ClassVar[Tuple[RoleSpec, ...]] = ()
-    #: ``config.json`` keys that pin a role's id.
-    role_config_keys: ClassVar[Dict[TokenRole, str]] = {}
-    #: Roles whose ids must never appear in a prompt given as raw ids without media.
-    media_roles: ClassVar[Tuple[TokenRole, ...]] = (TokenRole.IMAGE_PAD, TokenRole.VIDEO_PAD)
+    #: ``vocab`` members whose ids must never appear in a prompt given as raw ids without media.
+    media_tokens: ClassVar[Tuple[str, ...]] = ("IMAGE_PAD", "VIDEO_PAD")
     #: 0 for 1-D position ids, else the number of rows.
     position_rows: ClassVar[int] = 0
     #: Encoder kinds (``prepared.ENCODER_*``) this architecture's jobs use; the runtime checks the export has their IRs.
@@ -92,12 +90,7 @@ class Preprocessor:
         self.tokenizer = tokenizer or Tokenizer.from_model_dir(self.model_dir)
         self.processor_config, self.image_config, self.video_config = processor_configs(self.model_dir)
         self.template = self.load_template()
-        overrides = {}
-        for role, key in self.role_config_keys.items():
-            value = first_int(self.config.get(key, self.text_config.get(key)))
-            if value is not None and value >= 0:
-                overrides[role] = value
-        self.roles = RoleTable.resolve(self.tokenizer, self.role_specs, overrides)
+        self.vocab: Type[Vocab] = load_vocab(self.tokenizer, self.config)
         self.setup()
 
     # ------------------------------------------------------------------------------------------ hooks
@@ -158,10 +151,9 @@ class Preprocessor:
     def from_ids(self, input_ids: Any) -> PreparedPrompt:
         """A prompt given as token ids. It cannot carry media: its pixels are not there."""
         ids = np.asarray(input_ids, dtype=np.int64).reshape(-1)
-        for role in self.media_roles:
-            token_id = self.roles.get(role)
-            if token_id is not None and (ids == token_id).any():
-                raise VisionInputError(f"input_ids hold {role.value} tokens; send media as messages, not as raw ids")
+        for media_id in self.vocab.ids(self.media_tokens):
+            if (ids == media_id).any():
+                raise VisionInputError(f"input_ids hold {self.vocab.of(media_id).text} tokens; send media as messages, not as raw ids")
         if ids.size == 0:
             raise VisionInputError("input_ids is empty")
         return PreparedPrompt(ids, self.text_positions(ids.shape[0]), suppressed_token_ids=self.suppressed_token_ids)
@@ -191,9 +183,10 @@ class Preprocessor:
         if found != given:
             raise VisionInputError(f"The prompt holds {found} {what} placeholders for {given} {what}s")
 
-    def positions_of(self, ids: np.ndarray, role: TokenRole) -> np.ndarray:
-        token_id = self.roles.get(role)
-        return np.zeros(0, dtype=np.int64) if token_id is None else np.flatnonzero(ids == token_id)
+    def positions_of(self, ids: np.ndarray, name: str) -> np.ndarray:
+        """Positions of the ``vocab`` member ``name`` in ``ids`` (none when the architecture has no such token)."""
+        member = self.vocab.get(name)
+        return np.zeros(0, dtype=np.int64) if member is None else np.flatnonzero(ids == int(member))
 
 
 def iterate(values: Sequence[Any], what: str) -> Callable[[], Any]:

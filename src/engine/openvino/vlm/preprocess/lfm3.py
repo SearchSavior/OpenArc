@@ -12,19 +12,17 @@ the Qwen processors emit merge-block order, which the plan undoes.
 
 from __future__ import annotations
 
-import math
 import re
 from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
 from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, first_int, iterate, split_positions
+from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import Video
 from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, PreparedPrompt, VisionJob
 from src.engine.openvino.vlm.preprocess.qwen import QwenVisionProcessor, grids_of, merge_order
 from src.engine.openvino.vlm.text.chat_template import MARK_START
-from src.engine.openvino.vlm.text.roles import RoleSpec, TokenRole
 
 OMNI_SUPPRESSED_TOKENS = (
     "audio_token_id",
@@ -46,26 +44,13 @@ def group_timestamps(indices: List[int], fps: float, temporal: int) -> List[floa
 class LFM3VLPreprocessor(Preprocessor):
     model_types = ("lfm3_vl",)
     encoders = (ENCODER_VISION,)
-    role_specs = (
-        RoleSpec.of(TokenRole.IMAGE_PAD, "<|image|>"),
-        RoleSpec.of(TokenRole.VIDEO_PAD, "<|video|>"),
-        RoleSpec.of(TokenRole.VISION_START, "<|vision_start|>"),
-        RoleSpec.of(TokenRole.VISION_END, "<|vision_end|>"),
-    )
-    role_config_keys = {
-        TokenRole.IMAGE_PAD: "image_token_id",
-        TokenRole.VIDEO_PAD: "video_token_id",
-        TokenRole.VISION_START: "vision_start_token_id",
-        TokenRole.VISION_END: "vision_end_token_id",
-    }
-
     def setup(self) -> None:
         self.vision = QwenVisionProcessor(self.image_config, self.video_config)
         self.encoder_merge = int(self.config.get("downsample_factor", self.vision.merge))
-        self.image_token = self.roles.token(TokenRole.IMAGE_PAD)
-        self.video_token = self.roles.token(TokenRole.VIDEO_PAD)
-        self.start = self.roles.token(TokenRole.VISION_START)
-        self.end = self.roles.token(TokenRole.VISION_END)
+        self.image_token = self.vocab.IMAGE_PAD.text
+        self.video_token = self.vocab.VIDEO_PAD.text
+        self.start = self.vocab.VISION_START.text
+        self.end = self.vocab.VISION_END.text
 
     def image_tokens(self, grid) -> int:
         return int(np.prod(grid)) // self.vision.merge**2
@@ -101,11 +86,11 @@ class LFM3VLPreprocessor(Preprocessor):
 
     def plan(self, ids: np.ndarray, features: Dict[str, Any]) -> PreparedPrompt:
         jobs: List[VisionJob] = []
-        for role, pixels, grids_key, modality in (
-            (TokenRole.IMAGE_PAD, "pixel_values", "image_grid_thw", "image"),
-            (TokenRole.VIDEO_PAD, "pixel_values_videos", "video_grid_thw", "video"),
+        for token, pixels, grids_key, modality in (
+            ("IMAGE_PAD", "pixel_values", "image_grid_thw", "image"),
+            ("VIDEO_PAD", "pixel_values_videos", "video_grid_thw", "video"),
         ):
-            positions = self.positions_of(ids, role)
+            positions = self.positions_of(ids, token)
             if pixels not in features:
                 if positions.size:
                     raise VisionInputError(f"The prompt holds {modality} placeholders but no {modality} was given")
@@ -130,23 +115,12 @@ class LFM3OmniPreprocessor(LFM3VLPreprocessor):
     ``generate(generation_mode="text")`` does upstream."""
 
     model_types = ("lfm3_omni",)
-    role_specs = (
-        RoleSpec.of(TokenRole.IMAGE_PAD, "<|image|>"),
-        RoleSpec.of(TokenRole.VIDEO_PAD, "<|video|>"),
-        RoleSpec.of(TokenRole.VISION_START, ("<|media_start|>", "<|vision_start|>")),
-        RoleSpec.of(TokenRole.VISION_END, ("<|media_end|>", "<|vision_end|>")),
-    )
-    role_config_keys = {TokenRole.IMAGE_PAD: "image_token_id", TokenRole.VIDEO_PAD: "video_token_id"}
 
     def setup(self) -> None:
         super().setup()
         config = self.processor_config
-        for key, role in (("vision_start_token", TokenRole.VISION_START), ("vision_end_token", TokenRole.VISION_END)):
-            token = config.get(key)
-            if token and self.tokenizer.token_to_id(token) is not None:
-                setattr(self, "start" if role is TokenRole.VISION_START else "end", token)
         self.vision_markers = bool(config.get("vision_markers", True))
-        self.audio_token = config.get("audio_token", "<|audio|>")
+        self.audio_token = self.vocab.AUDIO_PAD.text
 
     def wrap(self, text: str) -> str:
         return self.start + text + self.end if self.vision_markers else text

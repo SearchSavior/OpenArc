@@ -1,16 +1,21 @@
-"""Incremental detokenization of one output segment (a reasoning block, a content run...).
+"""Incremental detokenization of one output bucket (a reasoning block, a content run...).
+
+The parser has already cut the ids into buckets by token id; this module only turns a bucket's ids into text.
 
 ``IncrementalDecoder`` turns token ids into text deltas without re-decoding the whole segment each step: it decodes
 from the previous token on (so word-initial spaces survive Metaspace / byte-level decoders) and holds a delta back
 while it ends in an incomplete UTF-8 sequence (``U+FFFD``).
 
-``TextStream`` adds the trimming a bucket wants: leading whitespace dropped, trailing whitespace held until more text
-follows it (and dropped if the segment ends first), and optionally the segment's first line (a channel name).
+``TextStream`` drops the template's framing at the bucket's edges by id: the architecture's standalone newline
+tokens (``vocab.NEWLINE`` / ``DOUBLE_NEWLINE``) that templates write around boundaries (``<think>\\n``,
+``\\n</think>\\n\\n``). Leading framing ids are dropped; trailing ones are held until a non-framing id follows (then
+they are text) or the bucket ends (then they are dropped). A newline the tokenizer merged into another token
+(``.\\n``) is that token's text and stays.
 """
 
 from __future__ import annotations
 
-from typing import List
+from typing import FrozenSet, List
 
 from src.engine.openvino.vlm.text.tokenizer import Tokenizer
 
@@ -46,38 +51,24 @@ class IncrementalDecoder:
 
 
 class TextStream:
-    def __init__(self, tokenizer: Tokenizer, strip: bool = True, drop_first_line: bool = False):
+    def __init__(self, tokenizer: Tokenizer, framing: FrozenSet[int] = frozenset()):
         self.decoder = IncrementalDecoder(tokenizer)
-        self.strip = strip
-        self.drop_first_line = drop_first_line
+        self.framing = framing
         self.started = False
-        self.pending = ""  # trailing whitespace held back
-
-    def _text(self, delta: str) -> str:
-        if self.drop_first_line:
-            newline = delta.find("\n")
-            if newline < 0:
-                return ""
-            delta, self.drop_first_line = delta[newline + 1 :], False
-        if not self.strip:
-            return delta
-        if not self.started:
-            delta = delta.lstrip()
-            if not delta:
-                return ""
-            self.started = True
-        combined = self.pending + delta
-        body = combined.rstrip()
-        self.pending = combined[len(body) :]
-        return body
+        self.held: List[int] = []  # trailing framing ids
 
     def push(self, token_id: int) -> str:
-        delta = self.decoder.push(token_id)
-        return self._text(delta) if delta else ""
+        token_id = int(token_id)
+        if token_id in self.framing:
+            if self.started:
+                self.held.append(token_id)
+            return ""
+        self.started = True
+        out = "".join(self.decoder.push(t) for t in self.held)
+        self.held = []
+        return out + self.decoder.push(token_id)
 
     def close(self) -> str:
-        """The rest of the segment; trailing whitespace is dropped."""
-        tail = self.decoder.flush()
-        out = self._text(tail) if tail else ""
-        self.pending = ""
-        return out
+        """The rest of the bucket; held trailing framing is dropped."""
+        self.held = []
+        return self.decoder.flush()

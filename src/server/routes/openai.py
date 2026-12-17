@@ -234,7 +234,7 @@ async def openai_chat_completions(
                     engine_parses = _engine_parses_output(record)
                     break
         if engine_parses:
-            # The engine buckets its own output by the architecture's token roles.
+            # The engine buckets its own output on the ids of the architecture's vocab enum.
             tool_parser_name = None
 
         if tool_parser_name is None and request.tools and not engine_parses:

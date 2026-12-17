@@ -22,7 +22,6 @@ from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import PixelConfig, Video, resize
 from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION_POS_MERGER, PreparedPrompt, VisionJob
-from src.engine.openvino.vlm.text.roles import RoleSpec, TokenRole
 
 Grid = Tuple[int, int, int]
 
@@ -295,18 +294,6 @@ class QwenVLPreprocessor(Preprocessor):
 
     model_types = ("qwen3_vl",)
     encoders = (ENCODER_VISION_POS_MERGER,)
-    role_specs = (
-        RoleSpec.of(TokenRole.IMAGE_PAD, "<|image_pad|>"),
-        RoleSpec.of(TokenRole.VIDEO_PAD, "<|video_pad|>"),
-        RoleSpec.of(TokenRole.VISION_START, "<|vision_start|>"),
-        RoleSpec.of(TokenRole.VISION_END, "<|vision_end|>"),
-    )
-    role_config_keys = {
-        TokenRole.IMAGE_PAD: "image_token_id",
-        TokenRole.VIDEO_PAD: "video_token_id",
-        TokenRole.VISION_START: "vision_start_token_id",
-        TokenRole.VISION_END: "vision_end_token_id",
-    }
     position_rows = 3
 
     def setup(self) -> None:
@@ -317,9 +304,9 @@ class QwenVLPreprocessor(Preprocessor):
         heads = int(vision.get("num_heads", vision.get("num_attention_heads", 16)))
         head_dim = int(vision.get("head_dim") or int(vision.get("hidden_size", 1152)) // heads)
         self.rotary_dim = head_dim // 2
-        self.image_token = self.roles.token(TokenRole.IMAGE_PAD)
-        self.video_token = self.roles.token(TokenRole.VIDEO_PAD)
-        self.video_wrapper = self.roles.token(TokenRole.VISION_START) + self.video_token + self.roles.token(TokenRole.VISION_END)
+        self.image_token = self.vocab.IMAGE_PAD.text
+        self.video_token = self.vocab.VIDEO_PAD.text
+        self.video_wrapper = self.vocab.VISION_START.text + self.video_token + self.vocab.VISION_END.text
 
     # ------------------------------------------------------------------------ text
     def image_tokens(self, grid: Grid) -> int:
@@ -328,7 +315,7 @@ class QwenVLPreprocessor(Preprocessor):
     def video_expansion(self, grid: Grid, video: Video) -> str:
         frame_tokens = (grid[1] * grid[2]) // self.vision.video_merge**2
         stamps = group_timestamps(video, self.vision.video_temporal)
-        start, end = self.roles.token(TokenRole.VISION_START), self.roles.token(TokenRole.VISION_END)
+        start, end = self.vocab.VISION_START.text, self.vocab.VISION_END.text
         return "".join(f"<{stamps[i]:.1f} seconds>" + start + self.video_token * frame_tokens + end for i in range(grid[0]))
 
     def expand(self, text: str, images: List[np.ndarray], videos: List[Video]) -> Tuple[str, Dict[str, Any]]:
@@ -370,8 +357,8 @@ class QwenVLPreprocessor(Preprocessor):
         image_grids = grids_of(features.get("image_grid_thw"))
         video_grids = grids_of(features.get("video_grid_thw"))
         jobs: List[VisionJob] = []
-        image_positions = self.positions_of(ids, TokenRole.IMAGE_PAD)
-        video_positions = self.positions_of(ids, TokenRole.VIDEO_PAD)
+        image_positions = self.positions_of(ids, "IMAGE_PAD")
+        video_positions = self.positions_of(ids, "VIDEO_PAD")
         if image_grids:
             split_positions(image_positions, [self.image_tokens(g) for g in image_grids], "image")
             jobs.append(self.vision_job(features["pixel_values"], image_grids, image_positions, "image"))
@@ -384,7 +371,7 @@ class QwenVLPreprocessor(Preprocessor):
             raise VisionInputError("The prompt holds video placeholders but no video was given")
         if image_grids or video_grids:
             mrope, delta = mrope_positions(
-                ids, self.roles.id(TokenRole.IMAGE_PAD), self.roles.id(TokenRole.VIDEO_PAD), image_grids, video_grids, self.vision.merge
+                ids, int(self.vocab.IMAGE_PAD), int(self.vocab.VIDEO_PAD), image_grids, video_grids, self.vision.merge
             )
         else:
             mrope, delta = self.text_positions(ids.shape[0])[-3:], 0

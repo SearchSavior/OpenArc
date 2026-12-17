@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
@@ -22,7 +22,6 @@ from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import LANCZOS, PixelConfig, Video, resize
 from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, PreparedPrompt, VisionJob
-from src.engine.openvino.vlm.text.roles import RoleSpec, TokenRole
 
 
 def smart_resize(height: int, width: int, patch_size: int, max_tokens: int) -> Tuple[int, int]:
@@ -44,16 +43,6 @@ def smart_resize(height: int, width: int, patch_size: int, max_tokens: int) -> T
 class MuseGlimmerPreprocessor(Preprocessor):
     model_types = ("muse_glimmer",)
     encoders = (ENCODER_VISION,)
-    role_specs = (
-        RoleSpec.of(TokenRole.IMAGE_PAD, "<|patch|>"),
-        RoleSpec.of(TokenRole.VIDEO_PAD, "<|video|>"),
-        RoleSpec.of(TokenRole.IMAGE_START, "<|image_start|>"),
-        RoleSpec.of(TokenRole.IMAGE_END, "<|image_end|>"),
-        RoleSpec.of(TokenRole.VIDEO_START, "<|vid_start|>"),
-        RoleSpec.of(TokenRole.VIDEO_END, "<|vid_end|>"),
-        RoleSpec.of(TokenRole.FRAME_SEPARATOR, "<|vid_frame_separator|>"),
-    )
-    role_config_keys = {TokenRole.IMAGE_PAD: "image_token_id", TokenRole.VIDEO_PAD: "video_token_id"}
 
     def setup(self) -> None:
         self.image = PixelConfig.from_dict(self.image_config, resample=LANCZOS)
@@ -67,7 +56,6 @@ class MuseGlimmerPreprocessor(Preprocessor):
         self.video_temporal = int(self.video.get("temporal_patch_size", self.temporal))
         self.max_frame_tokens = int(self.video.get("max_video_frame_tokens", 144))
         self.timestamp_format = str(self.video.get("frame_timestamp_format", "Time: {timestamp:.1f}s"))
-        self.tokens = {role: self.roles.token(role) for role, _ in self.roles.items()}
 
     # ------------------------------------------------------------------------ pixels
     def image_patches(self, image: np.ndarray) -> Tuple[np.ndarray, Tuple[int, int, int]]:
@@ -99,41 +87,41 @@ class MuseGlimmerPreprocessor(Preprocessor):
         stamps = list(video.timestamps[:: self.video_temporal])[:groups]
         while len(stamps) < groups:
             stamps.append(stamps[-1] if stamps else 0.0)
-        t = self.tokens
-        out = t[TokenRole.VIDEO_START]
+        v = self.vocab
+        out = v.VIDEO_START.text
         for g, stamp in enumerate(stamps):
-            out += self.timestamp_format.format(timestamp=stamp) + t[TokenRole.VIDEO_PAD] * tokens
-            out += t[TokenRole.FRAME_SEPARATOR] if g < groups - 1 else t[TokenRole.VIDEO_END]
+            out += self.timestamp_format.format(timestamp=stamp) + v.VIDEO_PAD.text * tokens
+            out += v.FRAME_SEPARATOR.text if g < groups - 1 else v.VIDEO_END.text
         return out
 
     def expand(self, text: str, images: List[np.ndarray], videos: List[Video]) -> Tuple[str, Dict[str, Any]]:
         features: Dict[str, Any] = {}
         replacements: Dict[str, Any] = {}
-        t = self.tokens
+        v = self.vocab
         if images:
             rows, grids = zip(*(self.image_patches(image) for image in images))
             features.update(pixel_values=np.concatenate(rows), image_grid_thw=np.asarray(grids, dtype=np.int64))
-            replacements[t[TokenRole.IMAGE_PAD]] = iterate(
-                [t[TokenRole.IMAGE_START] + t[TokenRole.IMAGE_PAD] * (int(np.prod(g)) // self.merge**2) + t[TokenRole.IMAGE_END] for g in grids], "image"
+            replacements[v.IMAGE_PAD.text] = iterate(
+                [v.IMAGE_START.text + v.IMAGE_PAD.text * (int(np.prod(g)) // self.merge**2) + v.IMAGE_END.text for g in grids], "image"
             )
         if videos:
             rows, grids = zip(*(self.video_patches(video) for video in videos))
             features.update(pixel_values_videos=np.concatenate(rows), video_grid_thw=np.asarray(grids, dtype=np.int64))
-            replacements[t[TokenRole.VIDEO_PAD]] = iterate([self.video_expansion(g, v) for g, v in zip(grids, videos)], "video")
+            replacements[v.VIDEO_PAD.text] = iterate([self.video_expansion(g, video) for g, video in zip(grids, videos)], "video")
         text, counts = self.replace_unmarked(text, replacements)
-        self.expect_counts(counts.get(t[TokenRole.IMAGE_PAD], 0), len(images), "image")
-        self.expect_counts(counts.get(t[TokenRole.VIDEO_PAD], 0), len(videos), "video")
+        self.expect_counts(counts.get(v.IMAGE_PAD.text, 0), len(images), "image")
+        self.expect_counts(counts.get(v.VIDEO_PAD.text, 0), len(videos), "video")
         return text, features
 
     # ------------------------------------------------------------------------ plan
     def plan(self, ids: np.ndarray, features: Dict[str, Any]) -> PreparedPrompt:
         """One job per encoder call: an image, or one temporal group of a video, with its own ``image_grid_thw``."""
         jobs: List[VisionJob] = []
-        for role, pixels, grids_key, merge, split, modality in (
-            (TokenRole.IMAGE_PAD, "pixel_values", "image_grid_thw", self.merge, False, "image"),
-            (TokenRole.VIDEO_PAD, "pixel_values_videos", "video_grid_thw", self.video_merge, True, "video"),
+        for token, pixels, grids_key, merge, split, modality in (
+            ("IMAGE_PAD", "pixel_values", "image_grid_thw", self.merge, False, "image"),
+            ("VIDEO_PAD", "pixel_values_videos", "video_grid_thw", self.video_merge, True, "video"),
         ):
-            positions = self.positions_of(ids, role)
+            positions = self.positions_of(ids, token)
             if pixels not in features:
                 if positions.size:
                     raise VisionInputError(f"The prompt holds {modality} placeholders but no {modality} was given")

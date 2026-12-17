@@ -22,17 +22,17 @@ from __future__ import annotations
 import itertools
 import math
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 
 import numpy as np
 from PIL import Image
 
 from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, first_int, iterate, read_json, runs
+from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, read_json, runs
 from src.engine.openvino.vlm.preprocess.media import BICUBIC, PixelConfig, Video, resize, to_rgb
 from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, ENCODER_VISION_RESAMPLER, PreparedPrompt, VisionJob
 from src.engine.openvino.vlm.text.chat_template import MARK_START, RenderedPrompt
-from src.engine.openvino.vlm.text.roles import RoleSpec, TokenRole
+from src.engine.openvino.vlm.text.vocab import Vocab
 
 IMAGE_TAG = "(<image>./</image>)"
 # Internal marker for a video in classic prompts; expanded into one image tag per frame.
@@ -119,7 +119,7 @@ def patchify_crop(chw: np.ndarray, patch: int) -> np.ndarray:
 class ClassicSlicer:
     """The remote ``MiniCPMVImageProcessor``: sizes are (width, height), slices are PIL crops."""
 
-    def __init__(self, config: Dict[str, Any]):
+    def __init__(self, config: Dict[str, Any], vocab: Type[Vocab]):
         self.max_slice_nums = int(config.get("max_slice_nums", 9))
         self.scale_resolution = int(config.get("scale_resolution", 448))
         self.patch = int(config.get("patch_size", 14))
@@ -128,15 +128,7 @@ class ClassicSlicer:
         self.query_num = int(config.get("image_feature_size", 64))
         self.mean = np.asarray(config.get("norm_mean", [0.5, 0.5, 0.5]), dtype=np.float32)
         self.std = np.asarray(config.get("norm_std", [0.5, 0.5, 0.5]), dtype=np.float32)
-        self.tokens = {
-            "im_start": config.get("im_start", "<image>"),
-            "im_end": config.get("im_end", "</image>"),
-            "slice_start": config.get("slice_start", "<slice>"),
-            "slice_end": config.get("slice_end", "</slice>"),
-            "unk": config.get("unk", "<unk>"),
-            "id_start": config.get("im_id_start", "<image_id>"),
-            "id_end": config.get("im_id_end", "</image_id>"),
-        }
+        self.vocab = vocab
 
     def find_best_resize(self, size: Tuple[float, float], allow_upscale: bool = False) -> Tuple[int, int]:
         width, height = size
@@ -192,14 +184,14 @@ class ClassicSlicer:
         return patchify_crop(np.ascontiguousarray(hwc.transpose(2, 0, 1)), self.patch)
 
     def placeholder(self, size: Tuple[int, int], index: int, max_slice_nums: int, use_image_id: bool) -> str:
-        t = self.tokens
-        out = t["im_start"] + t["unk"] * self.query_num + t["im_end"]
+        v = self.vocab
+        out = v.IMAGE_START.text + v.UNK.text * self.query_num + v.IMAGE_END.text
         if use_image_id:
-            out = f"{t['id_start']}{index}{t['id_end']}" + out
+            out = f"{v.IMAGE_ID_START.text}{index}{v.IMAGE_ID_END.text}" + out
         if self.slice_mode:
             grid = self.sliced_grid(size, max_slice_nums)
             if grid is not None:
-                piece = t["slice_start"] + t["unk"] * self.query_num + t["slice_end"]
+                piece = v.SLICE_START.text + v.UNK.text * self.query_num + v.SLICE_END.text
                 out += "\n".join(piece * grid[0] for _ in range(grid[1]))
         return out
 
@@ -207,27 +199,17 @@ class ClassicSlicer:
 class ClassicMiniCPMPreprocessor(Preprocessor):
     model_types = ("minicpmv", "minicpmo")
     encoders = (ENCODER_VISION_RESAMPLER,)
-    role_specs = (
-        RoleSpec.of(TokenRole.IMAGE_START, "<image>"),
-        RoleSpec.of(TokenRole.IMAGE_END, "</image>"),
-        RoleSpec.of(TokenRole.SLICE_START, "<slice>"),
-        RoleSpec.of(TokenRole.SLICE_END, "</slice>"),
-        RoleSpec.of(TokenRole.IMAGE_ID_START, "<image_id>", required=False),
-        RoleSpec.of(TokenRole.IMAGE_ID_END, "</image_id>", required=False),
-        RoleSpec.of(TokenRole.UNK, "<unk>"),
-    )
-    media_roles = (TokenRole.IMAGE_START, TokenRole.SLICE_START)
+    media_tokens = ("IMAGE_START", "SLICE_START")
 
     def setup(self) -> None:
         image_config = self.image_config or read_json(self.model_dir / "preprocessor_config.json")
-        self.slicer = ClassicSlicer(image_config)
+        self.slicer = ClassicSlicer(image_config, self.vocab)
         self.version = float(self.config.get("version", image_config.get("version", 2.6)) or 2.6)
         vision = self.vision_config
         self.patch = int(vision.get("patch_size", self.config.get("patch_size", 14)))
         image_size = int(vision.get("image_size", self.config.get("image_size", 448)))
         self.num_patches_per_side = image_size // int(self.config.get("patch_size", self.patch))
         self.embed_dim = int(self.text_config.get("hidden_size", self.config.get("hidden_size")))
-        self.add_bos = self.version <= 2.5 and bool(self.tokenizer.config.get("add_bos_token", False))
 
     def convert_image(self, image: Any) -> np.ndarray:
         # The remote processor drops alpha with ``convert("RGB")`` instead of compositing it.
@@ -324,14 +306,13 @@ class ClassicMiniCPMPreprocessor(Preprocessor):
         return final, features
 
     def image_bounds(self, ids: np.ndarray) -> np.ndarray:
-        starts = np.flatnonzero((ids == self.roles.id(TokenRole.IMAGE_START)) | (ids == self.roles.id(TokenRole.SLICE_START))) + 1
-        ends = np.flatnonzero((ids == self.roles.id(TokenRole.IMAGE_END)) | (ids == self.roles.id(TokenRole.SLICE_END)))
+        v = self.vocab
+        starts = np.flatnonzero((ids == int(v.IMAGE_START)) | (ids == int(v.SLICE_START))) + 1
+        ends = np.flatnonzero((ids == int(v.IMAGE_END)) | (ids == int(v.SLICE_END)))
         count = min(len(starts), len(ends))
         return np.stack([starts[:count], ends[:count]], axis=1) if count else np.zeros((0, 2), dtype=np.int64)
 
     def plan(self, ids: np.ndarray, features: Dict[str, Any]) -> PreparedPrompt:
-        if self.add_bos:
-            ids = np.concatenate([[self.tokenizer.special_id("bos_token")], ids]).astype(np.int64)
         bounds = self.image_bounds(ids)
         features["image_bound"] = bounds
         crops = features.get("pixel_values")
@@ -562,17 +543,6 @@ class NativeMiniCPMPreprocessor(Preprocessor):
 
     model_types = ("minicpmv4_6", "minicpm_ocr")
     encoders = (ENCODER_VISION,)
-    role_specs = (
-        RoleSpec.of(TokenRole.IMAGE_PAD, "<|image_pad|>"),
-        RoleSpec.of(TokenRole.VIDEO_PAD, "<|video_pad|>", required=False),
-        RoleSpec.of(TokenRole.IMAGE_START, "<image>"),
-        RoleSpec.of(TokenRole.IMAGE_END, "</image>"),
-        RoleSpec.of(TokenRole.SLICE_START, "<slice>"),
-        RoleSpec.of(TokenRole.SLICE_END, "</slice>"),
-        RoleSpec.of(TokenRole.IMAGE_ID_START, "<image_id>"),
-        RoleSpec.of(TokenRole.IMAGE_ID_END, "</image_id>"),
-    )
-    role_config_keys = {TokenRole.IMAGE_PAD: "image_token_id", TokenRole.VIDEO_PAD: "video_token_id"}
     #: Whether videos get ``<image_id>`` prefixes too (4.7 drops them).
     video_ids = True
 
@@ -587,7 +557,6 @@ class NativeMiniCPMPreprocessor(Preprocessor):
         merge = self.config.get("merge_kernel_size") or [2, 2]
         self.window_kernel = int(window[0] if isinstance(window, (list, tuple)) else window)
         self.merge_kernel = int(merge[0] if isinstance(merge, (list, tuple)) else merge)
-        self.tokens = {role: self.roles.token(role) for role, _ in self.roles.items()}
 
     # ------------------------------------------------------------------------ pixels
     def process_image(self, image: np.ndarray) -> Tuple[List[np.ndarray], List[Tuple[int, int]], List[int]]:
@@ -610,32 +579,32 @@ class NativeMiniCPMPreprocessor(Preprocessor):
 
     # ------------------------------------------------------------------------ text
     def image_expansion(self, sizes: List[Tuple[int, int]], grid: List[int]) -> str:
-        t, divisor = self.tokens, self.image.token_divisor
+        v, divisor = self.vocab, self.image.token_divisor
         counts = [h * w // divisor for h, w in sizes]
-        out = t[TokenRole.IMAGE_START] + t[TokenRole.IMAGE_PAD] * counts[0] + t[TokenRole.IMAGE_END]
+        out = v.IMAGE_START.text + v.IMAGE_PAD.text * counts[0] + v.IMAGE_END.text
         rows, cols = grid
         if self.image.slice_mode and rows > 0 and cols > 0:
             if len(counts) - 1 != rows * cols:
                 raise VisionInputError(f"{len(counts) - 1} slices for a {rows}x{cols} grid")
             lines = [
-                "".join(t[TokenRole.SLICE_START] + t[TokenRole.IMAGE_PAD] * n + t[TokenRole.SLICE_END] for n in counts[1 + r * cols : 1 + (r + 1) * cols])
+                "".join(v.SLICE_START.text + v.IMAGE_PAD.text * n + v.SLICE_END.text for n in counts[1 + r * cols : 1 + (r + 1) * cols])
                 for r in range(rows)
             ]
             out += "\n".join(lines)
         return out
 
     def video_expansion(self, sizes: List[Tuple[int, int]], grids: List[List[int]]) -> str:
-        t, divisor = self.tokens, self.video.token_divisor
-        video_pad = t[TokenRole.VIDEO_PAD]
+        v, divisor = self.vocab, self.video.token_divisor
+        video_pad = v.VIDEO_PAD.text
         out, offset = "", 0
         for rows, cols in grids:
             count = 1 + rows * cols
             frame = [h * w // divisor for h, w in sizes[offset : offset + count]]
             offset += count
-            piece = t[TokenRole.IMAGE_START] + video_pad * frame[0] + t[TokenRole.IMAGE_END]
+            piece = v.IMAGE_START.text + video_pad * frame[0] + v.IMAGE_END.text
             if self.video.slice_mode and rows > 0 and cols > 0:
                 per_slice = frame[1] if len(frame) > 1 else 0
-                slice_piece = t[TokenRole.SLICE_START] + video_pad * per_slice + t[TokenRole.SLICE_END]
+                slice_piece = v.SLICE_START.text + video_pad * per_slice + v.SLICE_END.text
                 piece += "\n".join(slice_piece * cols for _ in range(rows))
             out += piece
         return out
@@ -643,13 +612,13 @@ class NativeMiniCPMPreprocessor(Preprocessor):
     def with_ids(self, expansions: List[str], enabled: bool) -> List[str]:
         if not enabled:
             return expansions
-        t = self.tokens
-        return [f"{t[TokenRole.IMAGE_ID_START]}{i}{t[TokenRole.IMAGE_ID_END]}" + e for i, e in enumerate(expansions)]
+        v = self.vocab
+        return [f"{v.IMAGE_ID_START.text}{i}{v.IMAGE_ID_END.text}" + e for i, e in enumerate(expansions)]
 
     def expand(self, text: str, images: List[np.ndarray], videos: List[Video]) -> Tuple[str, Dict[str, Any]]:
         features: Dict[str, Any] = {}
         replacements: Dict[str, Any] = {}
-        t = self.tokens
+        image_pad, video_pad = self.vocab.IMAGE_PAD.text, self.vocab.VIDEO_PAD.text
         if images:
             values, sizes, grids, counts, expansions = [], [], [], [], []
             for image in images:
@@ -665,10 +634,8 @@ class NativeMiniCPMPreprocessor(Preprocessor):
                 grids=grids,
                 num_patches_per_image=counts,
             )
-            replacements[t[TokenRole.IMAGE_PAD]] = iterate(self.with_ids(expansions, self.image.use_image_id), "image")
+            replacements[image_pad] = iterate(self.with_ids(expansions, self.image.use_image_id), "image")
         if videos:
-            if TokenRole.VIDEO_PAD not in self.roles:
-                raise VisionInputError(f"{self.config.get('model_type')} has no video token; it does not take videos")
             values, sizes, grids, frames, expansions = [], [], [], [], []
             for video in videos:
                 v, s, g = self.process_video(video)
@@ -683,10 +650,10 @@ class NativeMiniCPMPreprocessor(Preprocessor):
                 grids_videos=np.asarray(grids, dtype=np.int64).reshape(-1, 2),
                 num_frames_per_video=frames,
             )
-            replacements[t[TokenRole.VIDEO_PAD]] = iterate(self.with_ids(expansions, self.video.use_image_id and self.video_ids), "video")
+            replacements[video_pad] = iterate(self.with_ids(expansions, self.video.use_image_id and self.video_ids), "video")
         text, counts = self.replace_unmarked(text, replacements)
-        self.expect_counts(counts.get(t[TokenRole.IMAGE_PAD], 0), len(images), "image")
-        self.expect_counts(counts.get(t.get(TokenRole.VIDEO_PAD, ""), 0) if videos else 0, len(videos), "video")
+        self.expect_counts(counts.get(image_pad, 0), len(images), "image")
+        self.expect_counts(counts.get(video_pad, 0), len(videos), "video")
         return text, features
 
     # ------------------------------------------------------------------------ plan
@@ -701,9 +668,8 @@ class NativeMiniCPMPreprocessor(Preprocessor):
             inputs["window_index"] = window_index(height, width, self.window_kernel)
         return inputs
 
-    def crop_jobs(self, ids: np.ndarray, role: TokenRole, pixels: Any, sizes: np.ndarray, slicer: NativeSlicer, modality: str) -> List[VisionJob]:
-        token_id = self.roles.get(role)
-        spans = runs(ids == token_id) if token_id is not None else []
+    def crop_jobs(self, ids: np.ndarray, token: str, pixels: Any, sizes: np.ndarray, slicer: NativeSlicer, modality: str) -> List[VisionJob]:
+        spans = runs(ids == int(self.vocab[token]))
         if len(spans) != len(sizes):
             raise VisionInputError(f"The prompt holds {len(spans)} {modality} runs for {len(sizes)} crops")
         pixels = np.asarray(pixels, dtype=np.float32)
@@ -724,10 +690,10 @@ class NativeMiniCPMPreprocessor(Preprocessor):
         jobs: List[VisionJob] = []
         image_sizes = np.asarray(features.get("target_sizes", np.zeros((0, 2))), dtype=np.int64).reshape(-1, 2)
         video_sizes = np.asarray(features.get("target_sizes_videos", np.zeros((0, 2))), dtype=np.int64).reshape(-1, 2)
-        if image_sizes.size or self.positions_of(ids, TokenRole.IMAGE_PAD).size:
-            jobs += self.crop_jobs(ids, TokenRole.IMAGE_PAD, features.get("pixel_values", np.zeros((1, 3, 1, 0))), image_sizes, self.image, "image")
-        if video_sizes.size or self.positions_of(ids, TokenRole.VIDEO_PAD).size:
-            jobs += self.crop_jobs(ids, TokenRole.VIDEO_PAD, features.get("pixel_values_videos", np.zeros((1, 3, 1, 0))), video_sizes, self.video, "video")
+        if image_sizes.size or self.positions_of(ids, "IMAGE_PAD").size:
+            jobs += self.crop_jobs(ids, "IMAGE_PAD", features.get("pixel_values", np.zeros((1, 3, 1, 0))), image_sizes, self.image, "image")
+        if video_sizes.size or self.positions_of(ids, "VIDEO_PAD").size:
+            jobs += self.crop_jobs(ids, "VIDEO_PAD", features.get("pixel_values_videos", np.zeros((1, 3, 1, 0))), video_sizes, self.video, "video")
         positions, offsets = self.positions(ids, image_sizes, video_sizes)
         return PreparedPrompt(ids, positions, offsets, jobs, features=features)
 
@@ -752,7 +718,7 @@ class MiniCPMV4_7Preprocessor(NativeMiniCPMPreprocessor):
         if not image_sizes.size and not video_sizes.size:
             return self.text_positions(ids.shape[0]), np.zeros(3, dtype=np.int64)
         pos, delta = canvas_positions(
-            ids, self.roles.id(TokenRole.IMAGE_PAD), self.roles.get(TokenRole.VIDEO_PAD), self.markers, image_sizes, video_sizes, self.merge_factor
+            ids, int(self.vocab.IMAGE_PAD), int(self.vocab.VIDEO_PAD), self.markers, image_sizes, video_sizes, self.merge_factor
         )
         return pos, np.full(3, delta, dtype=np.int64)
 

@@ -1,5 +1,5 @@
-"""Tool-call payload parsers. Each receives one tool-call slice, already cut out of the generated ids at its role
-tokens, and returns the calls in it as ``(name, arguments)``. They raise ``ToolCallError`` on a payload they cannot
+"""Tool-call payload parsers. Each receives one tool-call slice, already cut out of the generated ids at the
+architecture's ``Vocab`` ids, and returns the calls in it as ``(name, arguments)``. They raise ``ToolCallError`` on a payload they cannot
 read; the parser then hands the raw slice back as content instead of losing it."""
 
 from __future__ import annotations

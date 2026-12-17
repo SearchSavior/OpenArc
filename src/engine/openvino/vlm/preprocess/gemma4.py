@@ -18,10 +18,9 @@ from typing import Any, Dict, List, Sequence, Tuple
 import numpy as np
 
 from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, first_int, iterate, split_positions
+from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import PixelConfig, Video, resize
 from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, PreparedPrompt, VisionJob
-from src.engine.openvino.vlm.text.roles import RoleSpec, TokenRole
 
 SUPPORTED_SOFT_TOKENS = (70, 140, 280, 560, 1120)
 TOKEN_TYPE_IMAGE = 1
@@ -88,32 +87,15 @@ class Gemma4Pixels:
 class Gemma4Preprocessor(Preprocessor):
     model_types = ("gemma4", "gemma4_unified")
     encoders = (ENCODER_VISION,)
-    role_specs = (
-        RoleSpec.of(TokenRole.IMAGE_PAD, "<|image|>"),
-        RoleSpec.of(TokenRole.VIDEO_PAD, "<|video|>"),
-        RoleSpec.of(TokenRole.IMAGE_START, "<|image>"),
-        RoleSpec.of(TokenRole.IMAGE_END, "<image|>"),
-    )
-    role_config_keys = {
-        TokenRole.IMAGE_PAD: "image_token_id",
-        TokenRole.VIDEO_PAD: "video_token_id",
-        TokenRole.IMAGE_START: "boi_token_id",
-        TokenRole.IMAGE_END: "eoi_token_id",
-    }
 
     def setup(self) -> None:
         self.image_pixels = Gemma4Pixels(self.image_config, 280)
         self.video_pixels = Gemma4Pixels(self.video_config or self.image_config, 70)
-        self.image_token = self.roles.token(TokenRole.IMAGE_PAD)
-        self.video_token = self.roles.token(TokenRole.VIDEO_PAD)
-        self.boi = self.roles.token(TokenRole.IMAGE_START)
-        self.eoi = self.roles.token(TokenRole.IMAGE_END)
-        audio = first_int(self.config.get("audio_token_id"))
-        self.multimodal_ids = [self.roles.id(TokenRole.IMAGE_PAD), self.roles.id(TokenRole.VIDEO_PAD)] + ([audio] if audio is not None and audio >= 0 else [])
-        pad = self.text_config.get("pad_token_id", self.config.get("pad_token_id"))
-        if pad is None:
-            pad = self.tokenizer.special_id("pad_token")
-        self.pad_id = int(pad or 0)
+        v = self.vocab
+        self.image_token, self.video_token, self.boi, self.eoi = v.IMAGE_PAD.text, v.VIDEO_PAD.text, v.IMAGE_START.text, v.IMAGE_END.text
+        # Placeholder ids look up the pad row of the embedding table; their rows come from the encoders.
+        self.multimodal_ids = [int(v.IMAGE_PAD), int(v.VIDEO_PAD), int(v.AUDIO_PAD)]
+        self.pad_id = int(v.PAD)
 
     def expand(self, text: str, images: List[np.ndarray], videos: List[Video]) -> Tuple[str, Dict[str, Any]]:
         features: Dict[str, Any] = {}
@@ -156,11 +138,11 @@ class Gemma4Preprocessor(Preprocessor):
     def plan(self, ids: np.ndarray, features: Dict[str, Any]) -> PreparedPrompt:
         """One job per image and per video frame: the encoder takes a single padded item and returns its valid tokens."""
         jobs: List[VisionJob] = []
-        for role, pixels, position_ids, modality in (
-            (TokenRole.IMAGE_PAD, "pixel_values", "image_position_ids", "image"),
-            (TokenRole.VIDEO_PAD, "pixel_values_videos", "video_position_ids", "video"),
+        for token, pixels, position_ids, modality in (
+            ("IMAGE_PAD", "pixel_values", "image_position_ids", "image"),
+            ("VIDEO_PAD", "pixel_values_videos", "video_position_ids", "video"),
         ):
-            positions = self.positions_of(ids, role)
+            positions = self.positions_of(ids, token)
             if pixels not in features:
                 if positions.size:
                     raise VisionInputError(f"The prompt holds {modality} placeholders but no {modality} was given")
@@ -181,8 +163,8 @@ class Gemma4Preprocessor(Preprocessor):
     def add_token_inputs(self, prepared: PreparedPrompt) -> None:
         ids = prepared.input_ids
         types = np.zeros(ids.shape[0], dtype=np.int64)
-        types[ids == self.roles.id(TokenRole.IMAGE_PAD)] = TOKEN_TYPE_IMAGE
-        types[ids == self.roles.id(TokenRole.VIDEO_PAD)] = TOKEN_TYPE_VIDEO
+        types[ids == int(self.vocab.IMAGE_PAD)] = TOKEN_TYPE_IMAGE
+        types[ids == int(self.vocab.VIDEO_PAD)] = TOKEN_TYPE_VIDEO
         prepared.token_inputs["token_type_ids"] = types.reshape(-1, 1)
         prepared.embedding_ids = np.where(np.isin(ids, self.multimodal_ids), self.pad_id, ids)
 

@@ -123,9 +123,14 @@ transformers at runtime:
   `<tool_call>` or `<|image_pad|>`, are encoded as plain text. Only the template's own tokens keep their ids.
 - **Inference (device)** runs the vision IRs and a paged-attention language model. The runtime never sees grids, crops or
   placeholder tokens: it runs the encoder jobs it is given and writes their rows into the prompt.
-- **Output parsing** splits generated token ids into `reasoning_content`, `content` and `tool_calls`. It does this
-  only at the model's registered boundary tokens (`<think>`, `<tool_call>`, Gemma 4 channels, Muse Glimmer message
-  headers...), never by searching the text. The model type selects the format, so `--tool-call-parser` is ignored.
+- **Token ids** are fixed per architecture: each one has an enum of the literal ids OpenArc slices at (media
+  placeholders, `<think>`, `<tool_call>`, Gemma 4 channels, Muse Glimmer headers, newlines). At load the checkpoint's
+  `tokenizer.json` and `config.json` must agree with that enum, or the model is refused.
+- **Output parsing** splits generated token ids into `reasoning_content`, `content` and `tool_calls` by comparing
+  them with the enum, before anything is detokenized; the decoded text is never inspected. Only an isolated
+  tool-call slice is decoded and read as JSON / XML. A template newline that is its own token next to a boundary is
+  dropped by id; one the vocabulary fuses into a word (Qwen2's `".\n"`) stays in the text. The model type selects
+  the format, so `--tool-call-parser` is ignored.
   Tool calls are streamed whole, one delta per call, once the call's closing token arrives. A call cut off by
   `max_tokens` comes back as content.
 - Requests carrying `input_ids` are used exactly as given (text only: media need messages).
@@ -142,7 +147,7 @@ Supported `model_type`s (from the export's `config.json`):
 | LFM3-VL / LFM3-Omni | `lfm3_vl`, `lfm3_omni` | yes | yes (Omni: no audio in or out) |
 | MiniCPM-V 2.6 / MiniCPM-o 2.6 | `minicpmv`, `minicpmo` | yes | no |
 | MiniCPM-V 4.5 | `minicpmv` (version 4.5) | yes | yes (frames grouped six at a time) |
-| MiniCPM-V 4.6 / MiniCPM-OCR / MiniCPM-V 4.7 | `minicpmv4_6`, `minicpm_ocr`, `minicpmv4_7` | yes | yes, when the checkpoint has a video token |
+| MiniCPM-V 4.6 / MiniCPM-OCR / MiniCPM-V 4.7 | `minicpmv4_6`, `minicpm_ocr`, `minicpmv4_7` | yes | yes |
 
 ```
 openarc add \

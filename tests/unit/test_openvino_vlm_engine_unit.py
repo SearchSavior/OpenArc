@@ -16,6 +16,7 @@ from src.engine.openvino.vlm.engine import OV_VLM, parse_messages
 from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.pipeline import GenerationResult, PerfMetrics
 from src.engine.openvino.vlm.postprocess.parser import OutputFormat
+from src.engine.openvino.vlm.text.vocab import Vocab
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
 from src.engine.openvino.vlm.text.tokenizer import Tokenizer
 from src.engine.openvino.vlm.sampler import GenerationConfig
@@ -74,7 +75,7 @@ VOCAB = ["?", "Hel", "lo", "!", "<think>", "</think>", "<tool_call>", "</tool_ca
 
 
 def _tokenizer() -> Tokenizer:
-    """A real ``tokenizers`` tokenizer (word level, fused decoding) with the Hermes role tokens as specials."""
+    """A real ``tokenizers`` tokenizer (word level, fused decoding) with the Hermes boundary tokens added."""
     from tokenizers import Tokenizer as HFTokenizer
     from tokenizers import decoders, models
 
@@ -82,7 +83,18 @@ def _tokenizer() -> Tokenizer:
     tok.decoder = decoders.Fuse()
     tok.add_special_tokens(["<think>", "</think>"])
     tok.add_tokens(["<tool_call>", "</tool_call>"])
-    return Tokenizer(tok)
+    tokenizer = Tokenizer(tok)
+    StubVocab.verify(tokenizer)
+    return tokenizer
+
+
+class StubVocab(Vocab):
+    """The Hermes boundaries of ``VOCAB``, as an architecture enum."""
+
+    THINK_OPEN = 4, "<think>"
+    THINK_CLOSE = 5, "</think>"
+    TOOL_CALL_OPEN = 6, "<tool_call>"
+    TOOL_CALL_CLOSE = 7, "</tool_call>"
 
 
 IDS = {t: i for i, t in enumerate(VOCAB)}
@@ -103,6 +115,7 @@ class StubPipeline:
         self.gate = threading.Event() if gate else None
         self.seen = {}
         self.tokenizer = _tokenizer()
+        self.preprocessor = SimpleNamespace(vocab=StubVocab)
 
     def prepare(self, messages, images=(), videos=(), tools=None, **kwargs):
         self.seen["prepare"] = (messages, list(images), list(videos), tools, kwargs)
@@ -153,7 +166,7 @@ def _engine(tokens=(1, 2, 3), fail=None, finish="length", gate=False):
     load = ModelLoadConfig(model_path="/x", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="CPU")
     engine = OV_VLM(load)
     engine.pipeline = StubPipeline(list(tokens), fail, finish, gate)
-    engine.output_format = OutputFormat(engine.pipeline.tokenizer, "qwen3_vl")
+    engine.output_format = OutputFormat(engine.pipeline.tokenizer, StubVocab, "qwen3_vl")
     return engine
 
 
@@ -292,9 +305,10 @@ def test_load_model_maps_scheduler_settings(monkeypatch):
             created.update(path=path, device=device, properties=properties, prefill_chunk=prefill_chunk)
             self.language_model = SimpleNamespace(block_size=32, max_cache_tokens=None)
             self.tokenizer = "tok"
+            self.preprocessor = SimpleNamespace(vocab="vocab")
 
     monkeypatch.setattr(engine_module, "VLMPipeline", FakePipeline)
-    monkeypatch.setattr(engine_module, "OutputFormat", lambda tokenizer, model_type: ("format", tokenizer, model_type))
+    monkeypatch.setattr(engine_module, "OutputFormat", lambda tokenizer, vocab, model_type: ("format", tokenizer, vocab, model_type))
     load = ModelLoadConfig(
         model_path="/m", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="GPU",
         runtime_config={"KV_CACHE_PRECISION": "u8"}, cache_dir="/cache",
@@ -304,7 +318,7 @@ def test_load_model_maps_scheduler_settings(monkeypatch):
     engine.load_model(load)
     assert created == {"path": "/m", "device": "GPU", "properties": {"KV_CACHE_PRECISION": "u8", "CACHE_DIR": "/cache"}, "prefill_chunk": 256}
     assert engine.pipeline.language_model.max_cache_tokens == 320
-    assert engine.output_format == ("format", "tok", "qwen3_vl")
+    assert engine.output_format == ("format", "tok", "vocab", "qwen3_vl")
 
 
 def test_worker_keeps_the_engine_parsed_message():
