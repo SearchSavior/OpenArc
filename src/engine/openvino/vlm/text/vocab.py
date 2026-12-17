@@ -10,13 +10,13 @@ ids a ``config.json`` declares must agree too. The input side also writes the me
 placeholder in the rendered prompt, which the tokenizer then encodes back to the same id.
 
 Shared code reaches members by name (``vocab.get("THINK_OPEN")``); an architecture without that token simply has
-no such member.
+no such member. Each ``architecture.Architecture`` names its enum.
 """
 
 from __future__ import annotations
 
 from enum import IntEnum
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Type
+from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from src.engine.openvino.vlm.text.tokenizer import Tokenizer
 
@@ -128,65 +128,8 @@ class Qwen35Vocab(Vocab):
 
 
 # ================================================================================================ MiniCPM
-class MiniCPMV26Vocab(Vocab):
-    """MiniCPM-V 2.6 (Qwen2 vocabulary, no reasoning or tool tokens)."""
-
-    NEWLINE = 198, "\n"
-    DOUBLE_NEWLINE = 271, "\n\n"
-    UNK = 128244, "<unk>"
-    END_OF_TEXT = 151643, "<|endoftext|>"
-    TURN_START = 151644, "<|im_start|>"
-    TURN_END = 151645, "<|im_end|>"
-    IMAGE_START = 151646, "<image>"
-    IMAGE_END = 151647, "</image>"
-    SLICE_START = 151656, "<slice>"
-    SLICE_END = 151657, "</slice>"
-    IMAGE_ID_START = 151658, "<image_id>"
-    IMAGE_ID_END = 151659, "</image_id>"
-
-
-class MiniCPMO26Vocab(Vocab):
-    """MiniCPM-o 2.6 (Qwen2.5 vocabulary with tool-call tokens)."""
-
-    NEWLINE = 198, "\n"
-    DOUBLE_NEWLINE = 271, "\n\n"
-    UNK = 128244, "<unk>"
-    END_OF_TEXT = 151643, "<|endoftext|>"
-    TURN_START = 151644, "<|im_start|>"
-    TURN_END = 151645, "<|im_end|>"
-    TOOL_CALL_OPEN = 151657, "<tool_call>"
-    TOOL_CALL_CLOSE = 151658, "</tool_call>"
-    IMAGE_START = 151665, "<image>"
-    IMAGE_END = 151666, "</image>"
-    SLICE_START = 151675, "<slice>"
-    SLICE_END = 151676, "</slice>"
-    IMAGE_ID_START = 151677, "<image_id>"
-    IMAGE_ID_END = 151678, "</image_id>"
-
-
-class MiniCPMV45Vocab(Vocab):
-    """MiniCPM-V 4.5 (Qwen3 vocabulary)."""
-
-    NEWLINE = 198, "\n"
-    DOUBLE_NEWLINE = 271, "\n\n"
-    UNK = 128244, "<unk>"
-    END_OF_TEXT = 151643, "<|endoftext|>"
-    TURN_START = 151644, "<|im_start|>"
-    TURN_END = 151645, "<|im_end|>"
-    TOOL_CALL_OPEN = 151657, "<tool_call>"
-    TOOL_CALL_CLOSE = 151658, "</tool_call>"
-    THINK_OPEN = 151667, "<think>"
-    THINK_CLOSE = 151668, "</think>"
-    IMAGE_START = 151669, "<image>"
-    IMAGE_END = 151670, "</image>"
-    SLICE_START = 151679, "<slice>"
-    SLICE_END = 151680, "</slice>"
-    IMAGE_ID_START = 151681, "<image_id>"
-    IMAGE_ID_END = 151682, "</image_id>"
-
-
-class MiniCPMV46Vocab(Vocab):
-    """MiniCPM-V 4.6 / MiniCPM-OCR / MiniCPM-V 4.7 (the Qwen3.5 vocabulary plus MiniCPM's image markers)."""
+class MiniCPMV47Vocab(Vocab):
+    """MiniCPM-V 4.7 (the Qwen3.5 vocabulary plus MiniCPM's image markers)."""
 
     NEWLINE = 198, "\n"
     DOUBLE_NEWLINE = 271, "\n\n"
@@ -291,37 +234,3 @@ class LFM3OmniVocab(Vocab):
     VIDEO_PAD = 125029, "<|video|>"
     IMAGE_PAD = 125030, "<|image|>"
     AUDIO_PAD = 125031, "<|audio|>"
-
-
-# ================================================================================================ registry
-VOCABS: Dict[str, Type[Vocab]] = {
-    "qwen3_vl": Qwen3VLVocab,
-    **dict.fromkeys(("qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe"), Qwen35Vocab),
-    **dict.fromkeys(("gemma4", "gemma4_unified"), Gemma4Vocab),
-    "muse_glimmer": MuseGlimmerVocab,
-    "lfm3_vl": LFM3Vocab,
-    "lfm3_omni": LFM3OmniVocab,
-    "minicpmo": MiniCPMO26Vocab,
-    **dict.fromkeys(("minicpmv4_6", "minicpm_ocr", "minicpmv4_7"), MiniCPMV46Vocab),
-}
-#: ``model_type`` "minicpmv" covers several releases; ``config.json`` "version" tells them apart.
-MINICPMV_VERSIONS: Dict[float, Type[Vocab]] = {2.6: MiniCPMV26Vocab, 4.5: MiniCPMV45Vocab}
-
-
-def vocab_for(config: Mapping[str, Any]) -> Type[Vocab]:
-    model_type = config.get("model_type")
-    if model_type == "minicpmv":
-        version = float(config.get("version") or 2.6)
-        if version not in MINICPMV_VERSIONS:
-            raise VocabularyError(f"MiniCPM-V {version} is not supported; supported: {sorted(MINICPMV_VERSIONS)}")
-        return MINICPMV_VERSIONS[version]
-    if model_type not in VOCABS:
-        raise VocabularyError(f"No token vocabulary for model_type {model_type!r}")
-    return VOCABS[model_type]
-
-
-def load_vocab(tokenizer: Tokenizer, config: Mapping[str, Any]) -> Type[Vocab]:
-    """The checkpoint's enum, verified against its tokenizer and config."""
-    vocab = vocab_for(config)
-    vocab.verify(tokenizer, config)
-    return vocab

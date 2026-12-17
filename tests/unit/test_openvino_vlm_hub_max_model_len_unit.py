@@ -20,23 +20,19 @@ from vlm_hub import RELEASED, released_dir  # noqa: E402
 from src.engine.openvino.vlm.kv_cache import derive_max_model_len  # noqa: E402
 
 MAX_MODEL_LEN = {
-    "qwen3_vl": 262_144,
-    "qwen3_5": 262_144,
-    "qwen3_5_moe": 262_144,
-    "qwen4_exp": 262_144,
-    "qwen4_moe": 1_048_576,
-    "gemma4": 131_072,
-    "gemma4_unified": 262_144,
-    "muse_glimmer": 131_072,
-    "minicpmv": 32_768,
-    "minicpmo": 32_768,
-    "minicpmv4_5": 40_960,
-    "minicpmv4_6": 262_144,
-    "minicpmv4_6_thinking": 262_144,
-    "minicpm_ocr": 262_144,
-    "minicpmv4_7": 262_144,
-    "lfm3_vl": 128_000,
-    "lfm3_omni": 128_000,
+    "Qwen3VLForConditionalGeneration": 262_144,
+    "Qwen3_5ForConditionalGeneration": 262_144,
+    "Qwen3_5MoeForConditionalGeneration": 262_144,
+    "Qwen4ExpForConditionalGeneration": 262_144,
+    "Qwen4MoeForConditionalGeneration": 1_048_576,
+    "Gemma4ForConditionalGeneration": 131_072,
+    "Gemma4ForConditionalGeneration-31B": 262_144,
+    "Gemma4ForConditionalGeneration-MoE": 262_144,
+    "Gemma4UnifiedForConditionalGeneration": 262_144,
+    "MuseGlimmerForConditionalGeneration": 131_072,
+    "MiniCPMV4_7ForConditionalGeneration": 262_144,
+    "Lfm3VlForConditionalGeneration": 128_000,
+    "Lfm3OmniForConditionalGeneration": 128_000,
 }
 
 

@@ -15,7 +15,7 @@ from src.engine.openvino.vlm import engine as engine_module
 from src.engine.openvino.vlm.engine import OV_VLM, parse_messages
 from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.pipeline import GenerationResult, PerfMetrics
-from src.engine.openvino.vlm.postprocess.parser import OutputFormat
+from src.engine.openvino.vlm.postprocess.parser import HermesParser, OutputFormat
 from src.engine.openvino.vlm.text.vocab import Vocab
 from src.engine.openvino.vlm.kv_cache import ContextLengthError, generation_limit
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
@@ -105,8 +105,6 @@ TOOL = [IDS[t] for t in ["<tool_call>", "{", '"name"', ":", '"f"', ",", '"argume
 class StubPipeline:
     """Records what the engine hands to VLMPipeline and replays a fixed token stream."""
 
-    model_type = "qwen3_vl"
-
     def __init__(self, tokens, fail=None, finish="length", gate=False, max_model_len=64):
         self.tokens = tokens
         self.max_model_len = max_model_len
@@ -117,7 +115,7 @@ class StubPipeline:
         self.gate = threading.Event() if gate else None
         self.seen = {}
         self.tokenizer = _tokenizer()
-        self.preprocessor = SimpleNamespace(vocab=StubVocab)
+        self.architecture = SimpleNamespace(name="StubForConditionalGeneration", description=SimpleNamespace(vocab=StubVocab, parser=HermesParser))
 
     def prepare(self, messages, images=(), videos=(), tools=None, **kwargs):
         self.seen["prepare"] = (messages, list(images), list(videos), tools, kwargs)
@@ -171,7 +169,7 @@ def _engine(tokens=(1, 2, 3), fail=None, finish="length", gate=False, max_model_
     load = ModelLoadConfig(model_path="/x", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="CPU")
     engine = OV_VLM(load)
     engine.pipeline = StubPipeline(list(tokens), fail, finish, gate, max_model_len)
-    engine.output_format = OutputFormat(engine.pipeline.tokenizer, StubVocab, "qwen3_vl")
+    engine.output_format = OutputFormat(engine.pipeline.tokenizer, StubVocab, HermesParser)
     return engine
 
 
@@ -306,16 +304,15 @@ def _load(monkeypatch, scheduler_config=None, **fields):
     created = {}
 
     class FakePipeline:
-        model_type = "qwen3_vl"
         max_model_len = 1234
+        architecture = SimpleNamespace(name="StubForConditionalGeneration", description=SimpleNamespace(vocab="vocab", parser="parser"))
 
         def __init__(self, path, device, properties, prefill_chunk=None, max_model_len=None):
             created.update(path=path, device=device, properties=properties, prefill_chunk=prefill_chunk, max_model_len=max_model_len)
             self.tokenizer = "tok"
-            self.preprocessor = SimpleNamespace(vocab="vocab")
 
     monkeypatch.setattr(engine_module, "VLMPipeline", FakePipeline)
-    monkeypatch.setattr(engine_module, "OutputFormat", lambda tokenizer, vocab, model_type: ("format", tokenizer, vocab, model_type))
+    monkeypatch.setattr(engine_module, "OutputFormat", lambda tokenizer, vocab, parser: ("format", tokenizer, vocab, parser))
     load = ModelLoadConfig(
         model_path="/m", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="GPU",
         runtime_config={"KV_CACHE_PRECISION": "u8"}, cache_dir="/cache", scheduler_config=scheduler_config, **fields,
@@ -331,7 +328,7 @@ def test_load_model_maps_settings(monkeypatch):
         "path": "/m", "device": "GPU", "properties": {"KV_CACHE_PRECISION": "u8", "CACHE_DIR": "/cache"},
         "prefill_chunk": 256, "max_model_len": "32k",
     }
-    assert engine.output_format == ("format", "tok", "vocab", "qwen3_vl")
+    assert engine.output_format == ("format", "tok", "vocab", "parser")
 
 
 @pytest.mark.parametrize("value", [None, 4096, "32k", "auto", -1])

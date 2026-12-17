@@ -21,7 +21,7 @@ import numpy as np
 from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import PixelConfig, Video, resize
-from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION_POS_MERGER, PreparedPrompt, VisionJob
+from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
 
 Grid = Tuple[int, int, int]
 
@@ -292,10 +292,6 @@ def grids_of(value: Any) -> List[Grid]:
 class QwenVLPreprocessor(Preprocessor):
     """Qwen3-VL: 3-row M-RoPE."""
 
-    model_types = ("qwen3_vl",)
-    encoders = (ENCODER_VISION_POS_MERGER,)
-    position_rows = 3
-
     def setup(self) -> None:
         self.vision = QwenVisionProcessor(self.image_config, self.video_config)
         vision = self.vision_config
@@ -350,7 +346,6 @@ class QwenVLPreprocessor(Preprocessor):
             },
             targets,
             modality,
-            ENCODER_VISION_POS_MERGER,
         )
 
     def plan(self, ids: np.ndarray, features: Dict[str, Any]) -> PreparedPrompt:
@@ -384,9 +379,6 @@ class QwenVLPreprocessor(Preprocessor):
 
 class Qwen3_5Preprocessor(QwenVLPreprocessor):
     """Qwen3.5 / Qwen4: four position rows, a plain text row ahead of the three M-RoPE rows."""
-
-    model_types = ("qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe")
-    position_rows = 4
 
     def with_text_row(self, mrope: np.ndarray, delta: int) -> Tuple[np.ndarray, np.ndarray]:
         text = np.arange(mrope.shape[1], dtype=np.int64)[None, :]

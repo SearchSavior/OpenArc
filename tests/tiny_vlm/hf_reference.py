@@ -8,8 +8,7 @@ transformers / remote code the IR was exported with:
 ``REQUEST.json``: ``model_dir`` (HF checkpoint), ``processor_dir`` (the export), ``text`` (rendered prompt),
 ``mode``, ``image_size``, ``frames``, ``new_tokens``, ``trust_remote_code``, ``manual`` (recompute greedy loop for
 models whose ``generate`` rejects ``min_new_tokens`` / ``output_logits``), ``suppress`` (token ids masked in that
-loop), ``classic`` (MiniCPM-V/o remote ``get_vllm_embedding`` entry point), ``features`` (an ``.npz`` of OpenArc's
-preprocessed tensors; a list ``k`` is stored as ``k.0``, ``k.1``...).
+loop), ``features`` (an ``.npz`` of OpenArc's preprocessed tensors; a list ``k`` is stored as ``k.0``, ``k.1``...).
 
 The HF processor still builds the batch (it knows every keyword the model wants), then each of its tensors that
 OpenArc also produced is replaced by OpenArc's, so the reference runs the model on exactly the runtime's inputs.
@@ -24,8 +23,6 @@ import numpy as np
 import torch
 
 from media import request as build_request
-
-IMAGE_TAG, VIDEO_TAG = "(<image>./</image>)", "(<video>./</video>)"
 
 
 def load_features(path):
@@ -98,52 +95,6 @@ def greedy(step, ids, new_tokens, suppress):
     return tokens, first
 
 
-def classic(req, order, replaced):
-    from transformers import AutoModel, AutoProcessor, AutoTokenizer
-
-    visual, temporal = [], []
-    for item in order:
-        if isinstance(item, list):
-            visual += item
-            temporal += [list(range(s, min(s + 6, len(item)))) for s in range(0, len(item), 6)]
-        else:
-            visual.append(item)
-            temporal.append([-1])
-    has_video = req["mode"] in ("video", "both")
-    text = req["text"].replace(VIDEO_TAG, IMAGE_TAG * req["frames"])
-    extra = {"init_audio": False, "init_tts": False} if "minicpmo" in req["model_dir"] else {}
-    model = AutoModel.from_pretrained(req["model_dir"], torch_dtype=torch.float32, trust_remote_code=True, **extra).eval()
-    if visual:
-        processor = AutoProcessor.from_pretrained(req["processor_dir"], trust_remote_code=True)
-        kwargs = dict(temporal_ids=temporal, max_slice_nums=1, use_image_id=False) if has_video else {}
-        batch = processor(text, visual, return_tensors="pt", **kwargs)
-        ids = batch["input_ids"][0]
-        ours = load_features(req.get("features"))
-        pixel_values = batch["pixel_values"]
-        if "pixel_values" in ours:
-            crops = [torch.from_numpy(c) for c in ours["pixel_values"]]
-            theirs = pixel_values[0]
-            if len(crops) != len(theirs) or any(tuple(a.shape) != tuple(b.shape) for a, b in zip(crops, theirs)):
-                raise SystemExit("OpenArc crops differ in number or shape from the processor's")
-            pixel_values = [crops]
-            replaced.append("pixel_values")
-        data = dict(pixel_values=pixel_values, tgt_sizes=batch["tgt_sizes"], image_bound=batch["image_bound"])
-        if has_video:
-            data["temporal_ids"] = batch["temporal_ids"]
-    else:
-        tokenizer = AutoTokenizer.from_pretrained(req["processor_dir"], trust_remote_code=True)
-        ids = torch.tensor(tokenizer.encode(text))
-        data = dict(pixel_values=[[]], tgt_sizes=[[]], image_bound=[torch.zeros((0, 2), dtype=torch.long)])
-
-    def step(seq):
-        d = dict(data, input_ids=seq, position_ids=torch.arange(seq.shape[1])[None])
-        embeds, _ = model.get_vllm_embedding(d)
-        return model.llm(inputs_embeds=embeds, position_ids=d["position_ids"]).logits[0, -1]
-
-    tokens, first = greedy(step, ids, req["new_tokens"], req["suppress"])
-    return ids, tokens, first
-
-
 def native(req, images, videos, metadata, replaced):
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -178,9 +129,9 @@ def native(req, images, videos, metadata, replaced):
 
 def main(request_path, out_path):
     req = json.loads(open(request_path).read())
-    _, images, videos, metadata, order = build_request(req["mode"], tuple(req["image_size"]), req["frames"])
+    _, images, videos, metadata, _ = build_request(req["mode"], tuple(req["image_size"]), req["frames"])
     replaced = []
-    ids, tokens, first = classic(req, order, replaced) if req["classic"] else native(req, images, videos, metadata, replaced)
+    ids, tokens, first = native(req, images, videos, metadata, replaced)
     np.savez(out_path, input_ids=np.asarray(ids), tokens=np.asarray(tokens), logits=first.numpy(), replaced=np.asarray(replaced, dtype=str))
 
 

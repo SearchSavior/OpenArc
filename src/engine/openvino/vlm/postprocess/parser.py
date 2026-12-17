@@ -187,7 +187,7 @@ class OutputParser:
 # ================================================================================================ formats
 class ThinkToolParser(OutputParser):
     """``<think>...</think>`` reasoning and ``<tool_call>...</tool_call>`` calls (Qwen / MiniCPM / LFM families).
-    An architecture without those tokens (MiniCPM-V 2.6) has only content."""
+    An architecture without those tokens has only content."""
 
     def start(self, prompt_ids: List[int]) -> None:
         self.open_text(REASONING if self.left_open(prompt_ids, "THINK_OPEN", "THINK_CLOSE") else CONTENT)
@@ -337,32 +337,14 @@ class MuseGlimmerParser(OutputParser):
         return super().feed(token_ids)
 
 
-# ================================================================================================ registry
-PARSERS: Dict[str, type] = {
-    **dict.fromkeys(("qwen3_vl", "minicpmv", "minicpmo"), HermesParser),  # minicpmv covers 2.6 and 4.5 (config "version")
-    **dict.fromkeys(
-        ("qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe", "lfm3_vl", "lfm3_omni", "minicpmv4_6", "minicpm_ocr", "minicpmv4_7"),
-        QwenXMLParser,
-    ),
-    **dict.fromkeys(("gemma4", "gemma4_unified"), Gemma4Parser),
-    "muse_glimmer": MuseGlimmerParser,
-}
-
-
-def parser_class(model_type: Optional[str]) -> type:
-    cls = PARSERS.get(model_type or "")
-    if cls is None:
-        raise ValueError(f"No output parser for model_type {model_type!r}")
-    return cls
-
-
 class OutputFormat:
-    """A model's output parser class bound to its ``Vocab``; ``parser`` makes one per request."""
+    """An architecture's output parser class (``ModelDescription.parser``) bound to its ``Vocab``; ``parser`` makes
+    one per request."""
 
-    def __init__(self, tokenizer: Tokenizer, vocab: Type[Vocab], model_type: Optional[str]):
+    def __init__(self, tokenizer: Tokenizer, vocab: Type[Vocab], parser: Type[OutputParser]):
         self.tokenizer = tokenizer
         self.vocab = vocab
-        self.cls = parser_class(model_type)
+        self.cls = parser
         missing = [name for name in self.cls.required if vocab.get(name) is None]
         if missing:
             raise VocabularyError(f"{vocab.__name__} lacks {missing}, which {self.cls.__name__} needs")

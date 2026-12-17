@@ -12,12 +12,16 @@ server runs.
 Usage::
 
     uv run python tests/tiny_vlm/build_fixtures.py               # all models
-    uv run python tests/tiny_vlm/build_fixtures.py qwen3_vl gemma4
+    uv run python tests/tiny_vlm/build_fixtures.py Qwen3VLForConditionalGeneration Gemma4ForConditionalGeneration-31B
+
+A fixture is named after the transformers class of its checkpoint (``config.json`` ``architectures``), which is the
+``Architecture`` OpenArc must identify its export as; further releases of one architecture whose graphs differ get a
+``-<variant>`` suffix (Gemma 4 31B and MoE: no audio, ``token_type_ids``, empty per-layer inputs).
 
 Output: ``$OPENARC_TINY_VLM_DIR`` (default ``~/.cache/openarc/tiny_vlm``)::
 
-    <dir>/hf/<model_type>/   the HF checkpoint (torch reference for parity tests)
-    <dir>/ov/<model_type>/   the fp32 OpenVINO IR export
+    <dir>/hf/<name>/         the HF checkpoint (torch reference for parity tests)
+    <dir>/ov/<name>/         the fp32 OpenVINO IR export
     <dir>/venvs/<pin>/       export virtualenvs, reused between runs
 """
 
@@ -44,40 +48,43 @@ TORCH_INDEX = "https://download.pytorch.org/whl/cpu"
 
 @dataclass(frozen=True)
 class TinyModel:
-    model_type: str
+    name: str  # the checkpoint's transformers class, "-<variant>" for another release of it
     repo_id: str
     revision: str  # pinned Hub commit: the HF parity tests and the hub golden snapshot hold to these files
     transformers: str
     trust_remote_code: bool = False
 
+    @property
+    def architecture(self) -> str:
+        """The ``Architecture`` member the export must be identified as."""
+        return self.name.split("-")[0]
 
-# transformers pins follow MIN/MAX_TRANSFORMERS_VERSION of each optimum-intel export config (model_configs.py).
+
+# transformers pins follow MIN/MAX_TRANSFORMERS_VERSION of each optimum-intel export config (model_configs.py). Gemma 4
+# unified is pinned below its exporter's newest supported release: traced under transformers 5.27 its language model
+# keeps attention_mask / beam_idx references that SDPAToPagedAttention cannot rewrite.
 TINY_MODELS: dict[str, TinyModel] = {
-    m.model_type: m
+    m.name: m
     for m in (
-        TinyModel("qwen3_vl", "optimum-intel-internal-testing/tiny-random-qwen3-vl", "098dceb06fabbdbc1d4b9cecaf9aa4ee403d6bbb", "5.15.1"),
-        TinyModel("qwen3_5", "optimum-intel-internal-testing/tiny-random-qwen3.5", "aa8ac4a953c6081e0afaa34bd95cefd9c852ddbf", "5.15.1"),
-        TinyModel("qwen3_5_moe", "optimum-intel-internal-testing/tiny-random-qwen3.5-moe", "3061bafacf5a42fc57e620dc54ab19fae19ad594", "5.15.1"),
-        TinyModel("qwen4", "optimum-intel-internal-testing/tiny-random-qwen4", "6871505320374fa073067c7f1dfee58bf1107af4", "5.27.1"),
-        TinyModel("qwen4_exp", "optimum-intel-internal-testing/tiny-random-qwen38-flash-next", "b22804341534ca4f1f5e773c470f5f5bd6790a31", "5.27.1"),
-        TinyModel("qwen4_moe", "optimum-intel-internal-testing/tiny-random-qwen4-moe", "702926437696b39324e4b955cd6159c94c2ad5c7", "5.27.1"),
-        TinyModel("gemma4", "optimum-intel-internal-testing/tiny-random-gemma4", "422d12880b72b92b1547ac7ce2e1a4865f6bec6c", "5.15.1"),
-        TinyModel("muse_glimmer", "optimum-intel-internal-testing/tiny-random-muse-glimmer", "cb70af191bbbf704a47b7d24dd5287d97dd60103", "5.15.1"),
-        TinyModel("minicpmv4_6", "optimum-intel-internal-testing/tiny-random-minicpm-v-4_6", "b450308c00e1c10b14d788e77566bb2262b0e902", "5.15.1"),
-        TinyModel("minicpmv4_7", "optimum-intel-internal-testing/tiny-random-minicpmv47", "fe694eb87bfce475016e67dad456eb3c5f4cb56b", "5.23.0"),
-        TinyModel("minicpm_ocr", "optimum-intel-internal-testing/tiny-random-minicpm-ocr", "8eb49f0024627d684ea84526c5676d057fd875ea", "5.23.0"),
-        TinyModel("minicpmv", "optimum-intel-internal-testing/tiny-random-minicpmv-2_6", "22c06a2898594451d6532d154b131503d8089a2a", "4.57.6", True),
-        TinyModel("minicpmv4_5", "tiny-random/minicpm-v-4_5", "33b2bbb8bfaad05f746cfb975d8431697e49fd86", "4.57.6", True),
-        TinyModel("minicpmo", "optimum-intel-internal-testing/tiny-random-MiniCPM-o-2_6", "696346042324a37f82583dd7c38a5342d27a4c23", "4.51.3", True),
-        TinyModel("lfm3_vl", "optimum-intel-internal-testing/tiny-random-lfm3-vl", "f85d8efa6acad95eccc08cffd67775c4fb8e0fc8", "5.20.0", True),
-        TinyModel("lfm3_omni", "optimum-intel-internal-testing/tiny-random-lfm3-omni", "3f676311194543d9d150df336f038369c1bf5283", "5.20.0", True),
+        TinyModel("Qwen3VLForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-qwen3-vl", "098dceb06fabbdbc1d4b9cecaf9aa4ee403d6bbb", "5.15.1"),
+        TinyModel("Qwen3_5ForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-qwen3.5", "aa8ac4a953c6081e0afaa34bd95cefd9c852ddbf", "5.15.1"),
+        TinyModel("Qwen3_5MoeForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-qwen3.5-moe", "3061bafacf5a42fc57e620dc54ab19fae19ad594", "5.15.1"),
+        TinyModel("Qwen4ForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-qwen4", "6871505320374fa073067c7f1dfee58bf1107af4", "5.27.1"),
+        TinyModel("Qwen4ExpForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-qwen38-flash-next", "b22804341534ca4f1f5e773c470f5f5bd6790a31", "5.27.1"),
+        TinyModel("Qwen4MoeForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-qwen4-moe", "702926437696b39324e4b955cd6159c94c2ad5c7", "5.27.1"),
+        TinyModel("Gemma4ForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-gemma4", "422d12880b72b92b1547ac7ce2e1a4865f6bec6c", "5.15.1"),
+        TinyModel("Gemma4ForConditionalGeneration-31B", "optimum-intel-internal-testing/tiny-random-gemma4-31B", "737d788c3f87c65f5a2e1ef8f7d795041d99d142", "5.15.1"),
+        TinyModel("Gemma4ForConditionalGeneration-MoE", "optimum-intel-internal-testing/tiny-random-gemma4-moe", "dea814fec5762a2c0ddce1d66d33b854aac81dd2", "5.15.1"),
+        TinyModel("Gemma4UnifiedForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-gemma4-unified-it", "becd0eb532fcbccb96576e32eab0dd304e4e4c47", "5.15.1"),
+        TinyModel("MuseGlimmerForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-muse-glimmer", "cb70af191bbbf704a47b7d24dd5287d97dd60103", "5.15.1"),
+        TinyModel("MiniCPMV4_7ForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-minicpmv47", "fe694eb87bfce475016e67dad456eb3c5f4cb56b", "5.23.0"),
+        TinyModel("Lfm3VlForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-lfm3-vl", "f85d8efa6acad95eccc08cffd67775c4fb8e0fc8", "5.20.0", True),
+        TinyModel("Lfm3OmniForConditionalGeneration", "optimum-intel-internal-testing/tiny-random-lfm3-omni", "3f676311194543d9d150df336f038369c1bf5283", "5.20.0", True),
     )
 }
 
 # Extra packages the remote modeling code of some checkpoints imports at export time.
 EXTRA_PACKAGES = {
-    "4.57.6": ("timm", "einops"),
-    "4.51.3": ("timm", "einops", "soundfile", "librosa", "vector_quantize_pytorch", "vocos"),
     "5.20.0": ("timm", "einops"),
 }
 
@@ -124,10 +131,10 @@ def ensure_venv(root: Path, transformers_version: str) -> Path:
 
 
 def build(model: TinyModel, root: Path, force: bool = False) -> Path:
-    hf_dir = root / "hf" / model.model_type
-    ov_dir = root / "ov" / model.model_type
+    hf_dir = root / "hf" / model.name
+    ov_dir = root / "ov" / model.name
     if (ov_dir / "openvino_language_model.xml").exists() and not force:
-        print(f"{model.model_type}: up to date ({ov_dir})")
+        print(f"{model.name}: up to date ({ov_dir})")
         return ov_dir
     venv = ensure_venv(root, model.transformers)
     if not (hf_dir / "config.json").exists():
@@ -141,14 +148,14 @@ def build(model: TinyModel, root: Path, force: bool = False) -> Path:
     if model.trust_remote_code:
         cmd.append("--trust-remote-code")
     cmd.append(str(ov_dir))
-    log = root / "logs" / f"{model.model_type}.log"
+    log = root / "logs" / f"{model.name}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("w") as handle:
         print("+", " ".join(cmd), f"> {log}", flush=True)
         result = subprocess.run(cmd, stdout=handle, stderr=subprocess.STDOUT)
     if result.returncode != 0 or not (ov_dir / "openvino_language_model.xml").exists():
-        raise RuntimeError(f"{model.model_type}: export failed, see {log}")
-    print(f"{model.model_type}: exported to {ov_dir}")
+        raise RuntimeError(f"{model.name}: export failed, see {log}")
+    print(f"{model.name}: exported to {ov_dir}")
     return ov_dir
 
 

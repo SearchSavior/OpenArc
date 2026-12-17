@@ -133,25 +133,32 @@ transformers at runtime:
 - **Output parsing** splits generated token ids into `reasoning_content`, `content` and `tool_calls` by comparing
   them with the enum, before anything is detokenized; the decoded text is never inspected. Only an isolated
   tool-call slice is decoded and read as JSON / XML. A template newline that is its own token next to a boundary is
-  dropped by id; one the vocabulary fuses into a word (Qwen2's `".\n"`) stays in the text. The model type selects
+  dropped by id; one the vocabulary fuses into a word (Qwen2's `".\n"`) stays in the text. The architecture selects
   the format, so `--tool-call-parser` is ignored.
   Tool calls are streamed whole, one delta per call, once the call's closing token arrives. A call cut off by
   `max_tokens` comes back as content.
 - Requests carrying `input_ids` are used exactly as given (text only: media need messages).
 
-Supported `model_type`s (from the export's `config.json`):
+The architecture is read off the exported graphs at load, not from `config.json`: the set of IR files, the language
+model's inputs, its cache state kinds (KV, conv, gated-delta, QSA index caches), the layout of its `position_ids`,
+the vision encoder's inputs and whether the language model routes experts. An export that matches no supported
+architecture, or an architecture's IRs from another release, is refused with the closest match and what differs.
+Supported architectures (the transformers class each export was made from):
 
-| Family | model_type | Images | Videos |
+| Architecture | Releases | Images | Videos |
 | --- | --- | --- | --- |
-| Qwen3-VL | `qwen3_vl` | yes | yes |
-| Qwen3.5 | `qwen3_5`, `qwen3_5_moe` | yes | yes |
-| Qwen4 | `qwen4`, `qwen4_exp`, `qwen4_moe` | yes | yes |
-| Gemma 4 | `gemma4`, `gemma4_unified` | yes | yes |
-| Muse Glimmer | `muse_glimmer` | yes | yes |
-| LFM3-VL / LFM3-Omni | `lfm3_vl`, `lfm3_omni` | yes | yes (Omni: no audio in or out) |
-| MiniCPM-V 2.6 / MiniCPM-o 2.6 | `minicpmv`, `minicpmo` | yes | no |
-| MiniCPM-V 4.5 | `minicpmv` (version 4.5) | yes | yes (frames grouped six at a time) |
-| MiniCPM-V 4.6 / MiniCPM-OCR / MiniCPM-V 4.7 | `minicpmv4_6`, `minicpm_ocr`, `minicpmv4_7` | yes | yes |
+| `Qwen3VLForConditionalGeneration` | Qwen3-VL | yes | yes |
+| `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForConditionalGeneration` | Qwen3.5, Qwen3.5 MoE | yes | yes |
+| `Qwen4ForConditionalGeneration`, `Qwen4ExpForConditionalGeneration` (`Qwen4MoeForConditionalGeneration`) | Qwen4, Qwen3.8-Flash-Next, Qwen4 MoE | yes | yes |
+| `Gemma4ForConditionalGeneration` | Gemma 4 E2B / E4B / 31B / 26B-A4B | yes | yes |
+| `Gemma4UnifiedForConditionalGeneration` | Gemma 4 12B | yes | yes |
+| `MuseGlimmerForConditionalGeneration` | Muse Glimmer | yes | yes |
+| `MiniCPMV4_7ForConditionalGeneration` | MiniCPM-V 4.7 | yes | yes |
+| `Lfm3VlForConditionalGeneration`, `Lfm3OmniForConditionalGeneration` | LFM3-VL, LFM3-Omni | yes | yes (Omni: no audio in or out) |
+
+`Qwen4MoeForConditionalGeneration` is the same architecture as `Qwen4ExpForConditionalGeneration` (transformers
+derives it with other defaults), so both load as the latter. Earlier MiniCPM releases (V 2.6, o 2.6, V 4.5, V 4.6,
+OCR) are not supported.
 
 ```
 openarc add \

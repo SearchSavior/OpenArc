@@ -1,27 +1,23 @@
 """Vision encoders: run a ``VisionJob``'s tensors through the export's vision IRs.
 
-An encoder knows a dataflow between IRs, never a model: every shape, index, mask and position it consumes was
-computed by the preprocessor (``preprocess.prepared`` documents each kind's inputs). It returns one feature row per
-job target, plus deepstack rows when the IRs produce them.
+An encoder knows a dataflow between IRs (``architecture.Vision``), never a model: every shape, index, mask and
+position it consumes was computed by the preprocessor. It returns the job's feature rows (those ``job.rows`` picks),
+one per target, plus deepstack rows when the IRs produce them.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, ClassVar, Dict, Mapping, Optional, Tuple, Type
+from typing import Callable, ClassVar, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 import openvino as ov
 
+from src.engine.openvino.vlm.architecture import Vision
 from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.ir import IRModel, ir_path
-from src.engine.openvino.vlm.preprocess.prepared import (
-    ENCODER_VISION,
-    ENCODER_VISION_POS_MERGER,
-    ENCODER_VISION_RESAMPLER,
-    VisionJob,
-)
+from src.engine.openvino.vlm.preprocess.prepared import VisionJob
 
 Compile = Callable[[str], IRModel]
 
@@ -33,8 +29,9 @@ class EncoderOutput:
 
 
 class Encoder:
-    kind: ClassVar[str] = ""
     irs: ClassVar[Tuple[str, ...]] = ()
+    #: Deepstack layers the encoder emits (0: none).
+    deepstack_layers: int = 0
 
     def __init__(self, compile_ir: Compile, hidden_size: int):
         self.hidden_size = hidden_size
@@ -45,6 +42,15 @@ class Encoder:
         pass
 
     def __call__(self, job: VisionJob) -> EncoderOutput:
+        out = self.run(job)
+        if job.rows is not None:
+            if job.rows.size and job.rows.max() >= out.features.shape[0]:
+                raise VisionInputError(f"The {job.modality} job keeps row {int(job.rows.max())} of {out.features.shape[0]}")
+            deepstack = None if out.deepstack is None else out.deepstack[:, job.rows]
+            out = EncoderOutput(out.features[job.rows], deepstack)
+        return out
+
+    def run(self, job: VisionJob) -> EncoderOutput:
         raise NotImplementedError
 
     def rows(self, value: np.ndarray) -> np.ndarray:
@@ -56,27 +62,32 @@ class Encoder:
 
 
 class VisionEncoder(Encoder):
-    """``vision_embeddings`` once, with the job's tensors as its inputs."""
+    """``vision_embeddings`` once, with the job's tensors as its inputs (those the IR takes)."""
 
-    kind = ENCODER_VISION
     irs = ("vision_embeddings",)
 
-    def __call__(self, job: VisionJob) -> EncoderOutput:
+    def run(self, job: VisionJob) -> EncoderOutput:
         model = self.models["vision_embeddings"]
         inputs = {name: value for name, value in job.inputs.items() if name in model.input_names}
         return EncoderOutput(self.rows(model.first_output(**inputs)))
 
 
 class VisionPosMergerEncoder(Encoder):
-    """Patch embedding, interpolated position embedding, then the merger (block attention + rotary)."""
+    """Qwen: ``vision_embeddings`` on ``pixel_values``, plus the position embedding interpolated from the
+    ``vision_embeddings_pos`` rows at ``pos_indices`` with ``pos_weights`` and put in ``pos_order``, then
+    ``vision_embeddings_merger`` with ``attention_mask`` and ``rotary_pos_emb``; may emit deepstack features."""
 
-    kind = ENCODER_VISION_POS_MERGER
     irs = ("vision_embeddings", "vision_embeddings_pos", "vision_embeddings_merger")
 
     def setup(self) -> None:
-        self.has_deepstack = "deepstack_feature_lists" in self.models["vision_embeddings_merger"].output_names
+        merger = self.models["vision_embeddings_merger"]
+        if "deepstack_feature_lists" in merger.output_names:
+            layers = merger.output_shape("deepstack_feature_lists")[0]
+            if layers.is_dynamic:
+                raise ValueError("The vision merger's deepstack output must have a static layer count")
+            self.deepstack_layers = layers.get_length()
 
-    def __call__(self, job: VisionJob) -> EncoderOutput:
+    def run(self, job: VisionJob) -> EncoderOutput:
         x = job.inputs
         pixels = np.asarray(x["pixel_values"], dtype=np.float32)
         hidden = self.models["vision_embeddings"].first_output(hidden_states=pixels.reshape(pixels.shape[0], -1))
@@ -88,57 +99,22 @@ class VisionPosMergerEncoder(Encoder):
         )
         features = self.rows(out["last_hidden_state"])
         deepstack = None
-        if self.has_deepstack:
+        if self.deepstack_layers:
             stack = np.asarray(out["deepstack_feature_lists"], dtype=np.float32)
             deepstack = stack.reshape(stack.shape[0], -1, self.hidden_size)
         return EncoderOutput(features, deepstack)
 
 
-class VisionResamplerEncoder(Encoder):
-    """A padded crop batch through ``vision_embeddings``, its rows regrouped into ``resampler`` batches."""
-
-    kind = ENCODER_VISION_RESAMPLER
-    irs = ("vision_embeddings", "resampler")
-
-    def setup(self) -> None:
-        self.mask_is_bool = self.models["resampler"].input_dtype("key_padding_mask") == np.bool_
-
-    def __call__(self, job: VisionJob) -> EncoderOutput:
-        x = job.inputs
-        vision = self.models["vision_embeddings"].first_output(
-            pixel_values=x["pixel_values"], patch_attention_mask=x["patch_attention_mask"], position_ids=x["position_ids"]
-        )
-        flat = vision.reshape(-1, vision.shape[-1]).astype(np.float32, copy=False)
-        index = np.asarray(x["feature_index"], dtype=np.int64)
-        if index.size and index.max() >= flat.shape[0]:
-            raise VisionInputError(f"feature_index reaches row {int(index.max())}; the vision encoder produced {flat.shape[0]}")
-        gathered = np.concatenate([flat, np.zeros((1, flat.shape[1]), dtype=np.float32)])[np.where(index < 0, flat.shape[0], index)]
-        padding = np.asarray(x["key_padding_mask"], dtype=bool)
-        mask = padding if self.mask_is_bool else np.where(padding, -np.inf, 0.0).astype(np.float32)
-        out = self.models["resampler"].first_output(image_feature=gathered, pos_embed=x["pos_embed"], key_padding_mask=mask)
-        return EncoderOutput(self.rows(out))
+ENCODERS: Dict[Vision, type] = {Vision.SINGLE: VisionEncoder, Vision.POS_MERGER: VisionPosMergerEncoder}
 
 
-ENCODERS: Dict[str, Type[Encoder]] = {cls.kind: cls for cls in (VisionEncoder, VisionPosMergerEncoder, VisionResamplerEncoder)}
-
-
-def load_encoders(
-    kinds, model_dir: str | Path, core: ov.Core, device: str, properties: Mapping, hidden_size: int
-) -> Dict[str, Encoder]:
-    """Compile the IRs of every encoder kind in ``kinds`` (shared IRs are compiled once)."""
-    cache: Dict[str, IRModel] = {}
+def load_encoder(vision: Vision, model_dir: str | Path, core: ov.Core, device: str, properties: Mapping, hidden_size: int) -> Encoder:
+    """Compile the IRs of the ``vision`` dataflow."""
 
     def compile_ir(name: str) -> IRModel:
-        if name not in cache:
-            path = ir_path(model_dir, name)
-            if not path.exists():
-                raise FileNotFoundError(f"{path} is missing; export the model with optimum-cli")
-            cache[name] = IRModel(core, path, device, properties)
-        return cache[name]
+        path = ir_path(model_dir, name)
+        if not path.exists():
+            raise FileNotFoundError(f"{path} is missing; export the model with optimum-cli")
+        return IRModel(core, path, device, properties)
 
-    out: Dict[str, Encoder] = {}
-    for kind in kinds:
-        if kind not in ENCODERS:
-            raise ValueError(f"Unknown vision encoder kind {kind!r}; known: {', '.join(sorted(ENCODERS))}")
-        out[kind] = ENCODERS[kind](compile_ir, hidden_size)
-    return out
+    return ENCODERS[vision](compile_ir, hidden_size)

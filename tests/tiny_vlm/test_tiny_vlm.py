@@ -29,6 +29,7 @@ import pytest
 from build_fixtures import TINY_MODELS, fixtures_dir
 from media import request
 
+from src.engine.openvino.vlm.architecture import Architecture
 from src.engine.openvino.vlm.pipeline import VLMPipeline
 from src.engine.openvino.vlm.preprocess.media import Video
 
@@ -38,17 +39,16 @@ LOGITS_RTOL = 1e-4  # observed worst case 1.3e-5 (muse_glimmer image)
 
 ALL_MODES = ("text", "image", "video", "both")
 MODES = {m: ALL_MODES for m in TINY_MODELS}
-# 2.6 checkpoints take no video; the tiny MiniCPM-V 4.6 config has no video token.
-MODES.update({"minicpmv": ("text", "image"), "minicpmo": ("text", "image"), "minicpmv4_6": ("text", "image")})
-CLASSIC = {"minicpmv", "minicpmo", "minicpmv4_5"}  # remote-code MiniCPM: reference via get_vllm_embedding
-MANUAL = {"lfm3_omni"}  # remote generate() rejects min_new_tokens / output_logits
-# Multi-slice images trip MiniCPM-V 4.6's uniform-crop assumption in transformers 5.15; later versions fixed it.
-REFERENCE_VERSION = {"minicpmv4_6": "5.20.0"}
+MANUAL = {"Lfm3OmniForConditionalGeneration"}  # remote generate() rejects min_new_tokens / output_logits
 # The export venv's processor expands these prompts the way its older transformers release did (Qwen3-VL / Qwen3.5
 # videos: an extra <|vision_start|> per video). OpenArc follows the latest release (tests/integration checks it);
 # the reference then runs on OpenArc's ids.
-ID_DRIFT = {(m, mode) for m in ("qwen3_vl", "qwen3_5", "qwen3_5_moe") for mode in ("video", "both")}
-SLICED = ("minicpmv", "minicpmo", "minicpmv4_5", "minicpmv4_6", "minicpm_ocr", "minicpmv4_7")
+ID_DRIFT = {
+    (m, mode)
+    for m in ("Qwen3VLForConditionalGeneration", "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration")
+    for mode in ("video", "both")
+}
+SLICED = ("MiniCPMV4_7ForConditionalGeneration",)
 
 ROOT = fixtures_dir()
 _PIPELINES: dict = {}
@@ -100,7 +100,7 @@ def _greedy(pipe: VLMPipeline, inputs):
 
 
 def _reference(model, pipe, text, prepared, mode, image_size, frames, tmp_path):
-    version = REFERENCE_VERSION.get(model, TINY_MODELS[model].transformers)
+    version = TINY_MODELS[model].transformers
     python = ROOT / "venvs" / f"transformers-{version}" / "bin" / "python"
     if not python.exists():
         pytest.skip(f"export venv transformers-{version} missing")
@@ -115,7 +115,6 @@ def _reference(model, pipe, text, prepared, mode, image_size, frames, tmp_path):
         "trust_remote_code": TINY_MODELS[model].trust_remote_code,
         "manual": model in MANUAL,
         "suppress": sorted(int(i) for i in prepared.suppressed_token_ids),
-        "classic": model in CLASSIC,
         "features": str(_save_features(prepared, tmp_path / "features.npz")),
         "input_ids": prepared.input_ids.tolist(),
     }
@@ -154,14 +153,17 @@ def test_parity_with_hf(model, mode, tmp_path):
 
 @pytest.mark.parametrize("model", SLICED)
 def test_parity_with_hf_sliced_image(model, tmp_path):
-    """A 600x900 image: MiniCPM slices it into a source crop plus a grid of differently sized crops."""
+    """A 600x900 image: MiniCPM-V slices it into a source crop plus a grid of differently sized crops."""
     _assert_parity(model, "image", tmp_path, image_size=(600, 900))
 
 
-@pytest.mark.parametrize("model", ["minicpmv4_5"])
-def test_parity_with_hf_temporal_groups(model, tmp_path):
-    """Eight frames: two MiniCPM-V 4.5 temporal groups (6 + 2), the second padded in the 3-D resampler."""
-    _assert_parity(model, "both", tmp_path, frames=8)
+@pytest.mark.parametrize("model", list(TINY_MODELS))
+def test_export_is_identified_as_its_architecture(model):
+    """The pipeline identifies each export from its graphs as the transformers class of its checkpoint."""
+    pipe = _pipeline(model)
+    assert pipe.architecture is Architecture.named(TINY_MODELS[model].architecture)
+    hf_config = json.loads((ROOT / "hf" / model / "config.json").read_text())
+    assert Architecture.named(hf_config["architectures"][0]) is pipe.architecture
 
 
 @pytest.mark.parametrize("model", list(TINY_MODELS))

@@ -32,10 +32,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from vlm_hub import CASES, RELEASED, TINY_MODELS, case_id, hub_dir, prepare, preprocessor, released_preprocessor  # noqa: E402
+from vlm_hub import CASES, RELEASED, TINY_MODELS, architecture, case_id, hub_dir, prepare, preprocessor, released_preprocessor  # noqa: E402
 
 from src.engine.openvino.vlm.errors import VisionInputError  # noqa: E402
-from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION_RESAMPLER  # noqa: E402
 from src.engine.openvino.vlm.text import chat_template  # noqa: E402
 from src.engine.openvino.vlm.text.chat_template import MARK_END, MARK_START  # noqa: E402
 
@@ -91,8 +90,8 @@ def snapshot(prepared) -> Dict[str, Any]:
         "jobs": [
             {
                 "modality": job.modality,
-                "encoder": job.encoder,
                 "targets": _array_summary(job.targets),
+                **({} if job.rows is None else {"rows": _array_summary(job.rows)}),
                 "inputs": {k: _array_summary(v) for k, v in sorted(job.inputs.items())},
             }
             for job in prepared.jobs
@@ -156,25 +155,37 @@ def _control_ids(pre, ids) -> Counter:
 @pytest.mark.parametrize("model", MODELS)
 def test_loads_from_hub_json_alone(model):
     pre = preprocessor(model)
-    assert pre.config["model_type"] in type(pre).model_types
+    description = architecture(model).description
+    assert pre.architecture is architecture(model)
+    assert type(pre) is description.preprocessor and pre.vocab is description.vocab
+    assert pre.position_rows == description.position_rows
     assert not any(p.suffix in (".safetensors", ".bin", ".py") for p in hub_dir(model).rglob("*"))
-    assert pre.encoders, "the preprocessor must declare its encoder kinds"
+
+
+def test_a_preprocessor_is_its_architectures():
+    """An architecture builds its own preprocessor class; another's is refused."""
+    from src.engine.openvino.vlm.preprocess.qwen import QwenVLPreprocessor
+
+    gemma = "Gemma4ForConditionalGeneration"
+    with pytest.raises(TypeError, match="Gemma4ForConditionalGeneration is preprocessed by Gemma4Preprocessor"):
+        QwenVLPreprocessor(hub_dir(gemma), architecture(gemma))
 
 
 def test_preprocessing_imports_no_inference_stack():
     """Preprocessing and output parsing run without transformers, torch, OpenVINO or OpenVINO GenAI."""
-    dirs = {m: str(hub_dir(m)) for m in MODELS}
+    dirs = {m: [architecture(m).name, str(hub_dir(m))] for m in MODELS}
     code = (
         "import json, sys\n"
         "sys.path.insert(0, 'tests/unit')\n"
         "from vlm_hub import media\n"
-        "from src.engine.openvino.vlm.preprocess.registry import load_preprocessor\n"
+        "from src.engine.openvino.vlm.architecture import Architecture\n"
         "from src.engine.openvino.vlm.postprocess.parser import OutputFormat\n"
-        f"for model, path in json.loads({json.dumps(json.dumps(dirs))}).items():\n"
-        "    pre = load_preprocessor(path)\n"
+        f"for model, (name, path) in json.loads({json.dumps(json.dumps(dirs))}).items():\n"
+        "    description = Architecture[name].description\n"
+        "    pre = Architecture[name].preprocessor(path)\n"
         "    messages, images, _, _, _ = media.request('image')\n"
         "    pre(messages, images=images)\n"
-        "    OutputFormat(pre.tokenizer, pre.vocab, pre.config['model_type']).parser()\n"
+        "    OutputFormat(pre.tokenizer, description.vocab, description.parser).parser()\n"
         "loaded = {m for m, v in sys.modules.items() if v is not None}\n"
         "bad = sorted(m for m in loaded if m.split('.')[0] in ('transformers', 'torch', 'torchvision', 'openvino', 'openvino_genai'))\n"
         "assert not bad, bad\n"
@@ -200,8 +211,9 @@ def test_jobs_cover_exactly_the_placeholder_tokens(case):
     assert set(ids[targets].tolist()) <= placeholders
     np.testing.assert_array_equal(np.sort(targets), np.flatnonzero(is_placeholder))
     for job in prepared.jobs:
-        assert job.encoder in pre.encoders
         assert job.targets.size > 0
+        if job.rows is not None:
+            assert len(np.unique(job.rows)) == job.rows.size and job.rows.min() >= 0
 
 
 @pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
@@ -211,9 +223,6 @@ def test_jobs_follow_the_request_media(case):
     modalities = Counter(job.modality for job in prepared.jobs)
     if mode == "text":
         assert not prepared.jobs
-    elif all(job.encoder == ENCODER_VISION_RESAMPLER for job in prepared.jobs):
-        # MiniCPM-V classic: every crop and video frame goes through one resampler batch, as images (HF does the same).
-        assert len(prepared.jobs) == 1 and modalities == {"image": 1}
     else:
         assert (modalities["image"] > 0) == (mode in ("image", "both"))
         assert (modalities["video"] > 0) == (mode in ("video", "both"))

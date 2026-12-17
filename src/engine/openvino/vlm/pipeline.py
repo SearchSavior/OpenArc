@@ -2,8 +2,10 @@
 
 ``VLMPipeline`` composes three independent parts:
 
+0. ``architecture`` (``architecture.detect``): what the export is, identified from its graphs. Its
+   ``ModelDescription`` names the parts below.
 1. ``preprocessor`` (CPU, ``preprocess``): chat template, tokenizer and media -> ``PreparedPrompt`` (token ids,
-   positions, vision jobs). It is the only part that knows the architecture.
+   positions, vision jobs).
 2. ``embedder`` (device, ``embedder.PromptEmbedder``): runs the jobs' tensors through the vision IRs and the token
    embedding IRs, and writes the rows where the prepared prompt says.
 3. ``language_model`` (device, ``paged.PagedLanguageModel``): the paged-attention language model, prefilled in chunks
@@ -25,13 +27,13 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import numpy as np
 import openvino as ov
 
+from src.engine.openvino.vlm.architecture import Architecture, UnsupportedModelError, identify, read_signature
 from src.engine.openvino.vlm.embedder import EmbeddedPrompt, PromptEmbedder
 from src.engine.openvino.vlm.ir import ir_path
 from src.engine.openvino.vlm.kv_cache import DeviceMemory, derive_max_model_len, generation_limit, resolve_max_model_len
 from src.engine.openvino.vlm.paged import PagedLanguageModel
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, read_json
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
-from src.engine.openvino.vlm.preprocess.registry import load_preprocessor
 from src.engine.openvino.vlm.sampler import GenerationConfig, Sampler
 
 logger = logging.getLogger(__name__)
@@ -86,6 +88,8 @@ class VLMPipeline:
         by default, an int or ``"32k"``, or ``"auto"`` for the model's limit capped by free memory. The cache for it
         is reserved here, once (``kv_cache``).
     :param memory: What the device can give the cache (tests pass their own; measured after compilation otherwise).
+    :param architecture: Load the export as this architecture instead of identifying it (its description must still
+        match the graphs).
     """
 
     def __init__(
@@ -98,6 +102,7 @@ class VLMPipeline:
         core: Optional[ov.Core] = None,
         preprocessor: Optional[Preprocessor] = None,
         memory: Optional[Callable[[], DeviceMemory]] = None,
+        architecture: Optional[Architecture] = None,
     ):
         self.model_dir = Path(model_dir)
         self.device = device
@@ -105,15 +110,25 @@ class VLMPipeline:
         self.prefill_chunk = prefill_chunk
         self.core = core or ov.Core()
         self.config = read_json(self.model_dir / "config.json")
-        self.model_type = self.config.get("model_type")
-        self.preprocessor = preprocessor or load_preprocessor(self.model_dir, self.config)
+        language = self.core.read_model(ir_path(self.model_dir, "language"))
+        signature = read_signature(self.model_dir, self.core, language)
+        if architecture is None:
+            architecture = identify(signature)
+        elif not architecture.description.matches(signature):
+            raise UnsupportedModelError(f"This export is not {architecture.name}: {', '.join(architecture.description.differences(signature))}")
+        logger.info("%s: %s", architecture.name, signature)
+        self.architecture = architecture
+        self.signature = signature
+        self.preprocessor = preprocessor or architecture.preprocessor(self.model_dir)
         self.tokenizer = self.preprocessor.tokenizer
         self.model_max_len = derive_max_model_len(self.config)
         requested_len, fit_to_memory = resolve_max_model_len(max_model_len, self.model_max_len)
-        self.embedder = PromptEmbedder(self.model_dir, self.core, device, self.properties, self.preprocessor.encoders, self.config)
+        # The embedder compiles first, so the cache reservation sees the memory its IRs take.
+        self.embedder = PromptEmbedder(self.model_dir, self.core, architecture, signature.lm_inputs, device, self.properties)
         self.language_model = PagedLanguageModel(
-            self.core.read_model(ir_path(self.model_dir, "language")),
+            language,
             self.core,
+            architecture,
             device,
             self.properties,
             max_model_len=requested_len,
@@ -121,7 +136,6 @@ class VLMPipeline:
             memory=memory,
         )
         self.max_model_len = self.language_model.max_model_len
-        self.embedder.bind(self.language_model)
         self.default_generation_config = GenerationConfig.from_model_dir(self.model_dir)
         self._cancel = threading.Event()
         self._finish_reason = "length"
@@ -171,14 +185,18 @@ class VLMPipeline:
         return self.embedder.embed(prepared)
 
     def prefill(self, prompt: EmbeddedPrompt) -> Optional[np.ndarray]:
-        """Prefill the prompt in chunks; returns the last logits, ``None`` when cancelled."""
+        """Prefill the prompt in steps of about ``prefill_chunk`` tokens (never cutting a span the model attends to
+        whole); returns the last logits, ``None`` when cancelled."""
         total = len(prompt)
         chunk = self.prefill_chunk or total
         logits = None
-        for begin in range(0, total, chunk):
+        begin = 0
+        while begin < total:
             if self._cancel.is_set():
                 return None
-            logits = self.language_model.forward(prompt.step(begin, min(total, begin + chunk)), past_len=begin)
+            end = prompt.chunk_end(begin, chunk)
+            logits = self.language_model.forward(prompt.step(begin, end), past_len=begin)
+            begin = end
         return logits
 
     def stream(self, prepared: PreparedPrompt, config: Optional[GenerationConfig] = None, metrics: Optional[PerfMetrics] = None) -> Iterator[int]:

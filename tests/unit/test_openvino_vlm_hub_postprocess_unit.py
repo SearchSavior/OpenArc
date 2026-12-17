@@ -22,7 +22,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from vlm_hub import RELEASED, released_dir  # noqa: E402
+from vlm_hub import RELEASED, output_format, released_dir  # noqa: E402
 from vlm_hub import released_preprocessor as preprocessor  # noqa: E402
 
 from src.engine.openvino.vlm.postprocess.parser import CONTENT, REASONING, OutputFormat  # noqa: E402
@@ -60,8 +60,7 @@ def _takes_tools(model: str) -> bool:
 
 
 def _format(model: str) -> OutputFormat:
-    pre = preprocessor(model)
-    return OutputFormat(pre.tokenizer, pre.vocab, pre.config["model_type"])
+    return output_format(preprocessor(model))
 
 
 def _boundaries(model: str) -> Dict[int, str]:
@@ -187,7 +186,7 @@ def test_plain_answer_is_content(model):
 
 
 # ================================================================================================ truncation
-@pytest.mark.parametrize("model", [m for m in MODELS if m != "minicpmv"])
+@pytest.mark.parametrize("model", MODELS)
 def test_tool_call_cut_by_the_token_limit_is_content(model):
     """A tool call the token limit cuts off is not emitted; its raw text comes back as content."""
     boundaries = _boundaries(model)

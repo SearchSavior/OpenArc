@@ -8,19 +8,24 @@ the same with ``<|video|>``, each preceded by its ``mm:ss`` timestamp.
 
 Multimodal tokens are looked up in the embedding tables as the pad token, and ``token_type_ids`` mark image (1) and
 video (2) tokens for the vision-bidirectional attention.
+
+Gemma 4 unified (``Gemma4UnifiedImageProcessor`` / ``Gemma4UnifiedVideoProcessor``) has no vision tower: the same
+``patch_size`` patches are merged ``pooling_kernel_size``² at a time into one model patch per soft token (row-major
+over the merged grid, each merged patch flattened as its pixel rows, columns, channels), padded to
+``max_soft_tokens``. Its embedder keeps the padding rows, so a job keeps the first ``n`` of them.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import PixelConfig, Video, resize
-from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, PreparedPrompt, VisionJob
+from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
 
 SUPPORTED_SOFT_TOKENS = (70, 140, 280, 560, 1120)
 TOKEN_TYPE_IMAGE = 1
@@ -84,13 +89,37 @@ class Gemma4Pixels:
         return np.stack(values).astype(np.float32), np.stack(positions).astype(np.int64), soft
 
 
+class Gemma4UnifiedPixels(Gemma4Pixels):
+    """``patches_merge`` of every ``pool`` x ``pool`` block of patches, padded to ``max_soft_tokens``."""
+
+    def __call__(self, frames: Sequence[np.ndarray], height: int, width: int) -> Tuple[np.ndarray, np.ndarray, int]:
+        """Same-size ``uint8`` frames -> pixel_values [n, soft_tokens, (k*P)²*C], positions [n, soft_tokens, 2], soft tokens."""
+        values, positions = [], []
+        soft = 0
+        k = self.pool
+        for frame in frames:
+            chw = self.pixels.pixels(resize(frame, height, width, self.pixels.resample))
+            c, h, w = chw.shape
+            gh, gw = h // (self.patch * k), w // (self.patch * k)
+            # [C, gh, k, P, gw, k, P] -> [gh, gw, k, P, k, P, C]: each merged patch is its k*P rows of k*P pixels.
+            merged = chw.reshape(c, gh, k, self.patch, gw, k, self.patch).transpose(1, 4, 2, 3, 5, 6, 0).reshape(gh * gw, -1)
+            grid_x, grid_y = np.meshgrid(np.arange(gw), np.arange(gh), indexing="xy")
+            real = np.stack([grid_x, grid_y], axis=-1).reshape(gh * gw, 2)
+            pad = self.soft_tokens - merged.shape[0]
+            if pad < 0:
+                raise VisionInputError(f"{merged.shape[0]} merged patches exceed the budget of {self.soft_tokens}")
+            values.append(np.pad(merged, ((0, pad), (0, 0))))
+            positions.append(np.pad(real, ((0, pad), (0, 0)), constant_values=-1))
+            soft = merged.shape[0]
+        return np.stack(values).astype(np.float32), np.stack(positions).astype(np.int64), soft
+
+
 class Gemma4Preprocessor(Preprocessor):
-    model_types = ("gemma4", "gemma4_unified")
-    encoders = (ENCODER_VISION,)
+    pixels_class = Gemma4Pixels
 
     def setup(self) -> None:
-        self.image_pixels = Gemma4Pixels(self.image_config, 280)
-        self.video_pixels = Gemma4Pixels(self.video_config or self.image_config, 70)
+        self.image_pixels = self.pixels_class(self.image_config, 280)
+        self.video_pixels = self.pixels_class(self.video_config or self.image_config, 70)
         v = self.vocab
         self.image_token, self.video_token, self.boi, self.eoi = v.IMAGE_PAD.text, v.VIDEO_PAD.text, v.IMAGE_START.text, v.IMAGE_END.text
         # Placeholder ids look up the pad row of the embedding table; their rows come from the encoders.
@@ -155,10 +184,15 @@ class Gemma4Preprocessor(Preprocessor):
             values = values.reshape(-1, *values.shape[-2:])
             item_positions = item_positions.reshape(-1, *item_positions.shape[-2:])
             for i, targets in enumerate(split_positions(positions, counts, modality)):
-                jobs.append(VisionJob({"pixel_values": values[i : i + 1], "image_position_ids": item_positions[i : i + 1]}, targets, modality))
+                inputs = {"pixel_values": values[i : i + 1], "image_position_ids": item_positions[i : i + 1]}
+                jobs.append(VisionJob(inputs, targets, modality, self.job_rows(targets.shape[0])))
         prepared = PreparedPrompt(ids, jobs=jobs, features=features)
         self.add_token_inputs(prepared)
         return prepared
+
+    def job_rows(self, count: int) -> Optional[np.ndarray]:
+        """The encoder output rows of an item's ``count`` soft tokens (``None``: the encoder returns exactly those)."""
+        return None
 
     def add_token_inputs(self, prepared: PreparedPrompt) -> None:
         ids = prepared.input_ids
@@ -172,3 +206,10 @@ class Gemma4Preprocessor(Preprocessor):
         prepared = super().from_ids(input_ids)
         self.add_token_inputs(prepared)
         return prepared
+
+
+class Gemma4UnifiedPreprocessor(Gemma4Preprocessor):
+    pixels_class = Gemma4UnifiedPixels
+
+    def job_rows(self, count: int) -> Optional[np.ndarray]:
+        return np.arange(count)

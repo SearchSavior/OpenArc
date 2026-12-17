@@ -1,48 +1,26 @@
-"""MiniCPM-V preprocessing.
+"""MiniCPM-V 4.7 preprocessing (transformers ``MiniCPMV4_7Processor`` with ``MiniCPMV4_6ImageProcessor`` /
+``MiniCPMV4_6VideoProcessor``).
 
-Classic MiniCPM-V 2.x / 4.5 and MiniCPM-o 2.x (``minicpmv`` / ``minicpmo``; the checkpoints' remote
-``MiniCPMVImageProcessor`` + ``MiniCPMVProcessor``)
-    An image is resized to a multiple of the patch size around ``scale_resolution``² and, when larger, also cut into a
-    grid of slices. The chat template writes ``(<image>./</image>)`` per image; each becomes
-    ``<image_id>i</image_id><image><unk> x query_num</image>`` plus one ``<slice>...</slice>`` per slice (rows joined by
-    newlines). The vision encoder runs on all crops as one padded batch and the resampler turns each crop into
-    ``query_num`` tokens with host-computed 2-D sin-cos keys. From 4.5, a video is its frames as unsliced images grouped
-    six at a time: a group shares one placeholder and one resampler row whose keys are its frames' patches with a 1-D
-    temporal sin-cos added (the 3-D resampler).
-
-MiniCPM-V 4.6 / MiniCPM-OCR / MiniCPM-V 4.7 (native transformers processors)
-    Same slicing with ``<|image_pad|>`` / ``<|video_pad|>`` runs (``h * w / 16`` tokens per crop, ``/ 4`` in ``4x``
-    mode). The encoder takes one crop per call with its nearest-bucket position ids, window-attention order and merge
-    order. Positions are 1-D (4.6), three equal rows (OCR) or the canvas M-RoPE of ``MiniCPMV4_7Model.get_rope_index``
-    (4.7).
+An image is resized to a multiple of ``patch_size * merge`` around ``scale_resolution``² and, when larger, also cut
+into a grid of slices. Each crop becomes ``<image>`` (or ``<slice>``) + ``<|image_pad|>`` x ``h * w / 16`` (``/ 4``
+in ``4x`` downsample mode) + ``</image>`` (``</slice>``), slice rows joined by newlines, the image prefixed with
+``<image_id>i</image_id>``; a video frame is the same with ``<|video_pad|>`` and no id. The encoder takes one crop per
+call with its nearest-bucket position ids, window-attention order and merge order. Positions are the canvas M-RoPE
+of ``MiniCPMV4_7Model.get_rope_index``: a thumbnail stretched over its slices, markers pinned to the canvas edges.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
-import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from PIL import Image
 
 from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, read_json, runs
-from src.engine.openvino.vlm.preprocess.media import BICUBIC, PixelConfig, Video, resize, to_rgb
-from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, ENCODER_VISION_RESAMPLER, PreparedPrompt, VisionJob
-from src.engine.openvino.vlm.text.chat_template import MARK_START, RenderedPrompt
-from src.engine.openvino.vlm.text.vocab import Vocab
-
-IMAGE_TAG = "(<image>./</image>)"
-# Internal marker for a video in classic prompts; expanded into one image tag per frame.
-VIDEO_TAG = "(<video>./</video>)"
-# Media slots ``template_messages`` writes into user content. The template marks control tokens in user text, so the
-# tags themselves would come out marked (and never expand); these private-use characters stand in until ``expand``.
-IMAGE_SLOT = "\U000f0002"
-VIDEO_SLOT = "\U000f0003"
-# MiniCPM-V 4.5 folds up to this many consecutive frames into one set of resampler queries.
-TEMPORAL_GROUP = 6
+from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, runs
+from src.engine.openvino.vlm.preprocess.media import PixelConfig, Video, resize
+from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
 
 
 # ------------------------------------------------------------------------------------------------- shared math
@@ -66,19 +44,6 @@ def nearest_position_ids(height: int, width: int, num_patches_per_side: int) -> 
     return (bucket_h[:, None] * num_patches_per_side + bucket_w[None, :]).reshape(-1).astype(np.int64)
 
 
-def classic_position_ids(sizes: np.ndarray, max_patches: int, num_patches_per_side: int) -> np.ndarray:
-    """optimum-intel ``_prepare_vis_position_ids`` (classic NaViT): bucketized ids for the valid patches, 0 elsewhere."""
-    n = num_patches_per_side
-    boundaries = torch_arange_f32(1 / n, 1.0, 1 / n)
-    out = np.zeros((len(sizes), max_patches), dtype=np.int64)
-    for i, (h, w) in enumerate(sizes):
-        fh = torch_arange_f32(0, 1 - 1e-6, float(np.float32(1 / np.float32(h))))
-        fw = torch_arange_f32(0, 1 - 1e-6, float(np.float32(1 / np.float32(w))))
-        ids = (np.searchsorted(boundaries, fh, side="right")[:, None] * n + np.searchsorted(boundaries, fw, side="right")).reshape(-1)
-        out[i, : ids.shape[0]] = ids
-    return out
-
-
 def window_index(height: int, width: int, kernel: int) -> np.ndarray:
     """Hugging Face ``get_vision_window_index`` (merge 1, patch 1): raster ids grouped by ``kernel``² windows."""
     pad_h = kernel - height % kernel
@@ -96,359 +61,24 @@ def grouping_index(height: int, width: int, kernel: int) -> np.ndarray:
     return np.arange(height * width).reshape(height // kernel, kernel, width // kernel, kernel).transpose(0, 2, 1, 3).reshape(-1)
 
 
-def sincos_1d(embed_dim: int, positions: np.ndarray) -> np.ndarray:
-    omega = np.arange(embed_dim // 2, dtype=np.float32) / np.float32(embed_dim / 2.0)
-    omega = 1.0 / 10000**omega
-    out = np.einsum("...,d->...d", positions.astype(np.float32), omega)
-    return np.concatenate([np.sin(out), np.cos(out)], axis=-1)
-
-
-def sincos_2d(embed_dim: int, height: int, width: int) -> np.ndarray:
-    """[height, width, embed_dim]: first half encodes the column, second half the row (MiniCPM resampler)."""
-    grid_w, grid_h = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
-    return np.concatenate([sincos_1d(embed_dim // 2, grid_w), sincos_1d(embed_dim // 2, grid_h)], axis=-1).astype(np.float32)
-
-
 def patchify_crop(chw: np.ndarray, patch: int) -> np.ndarray:
     """[C, H, W] -> NaViT layout [C, patch, H * W / patch] (patch rows, then patches row-major, then patch columns)."""
     c, h, w = chw.shape
     return np.ascontiguousarray(chw.reshape(c, h // patch, patch, w // patch, patch).transpose(0, 2, 1, 3, 4).reshape(c, patch, -1))
 
 
-# ================================================================================================= classic
-class ClassicSlicer:
-    """The remote ``MiniCPMVImageProcessor``: sizes are (width, height), slices are PIL crops."""
+# ------------------------------------------------------------------------------------------------- slicing
+class Slicer:
+    """``MiniCPMV4_6ImageProcessor`` / ``MiniCPMV4_6VideoProcessor`` slicing. Sizes are (height, width)."""
 
-    def __init__(self, config: Dict[str, Any], vocab: Type[Vocab]):
-        self.max_slice_nums = int(config.get("max_slice_nums", 9))
-        self.scale_resolution = int(config.get("scale_resolution", 448))
-        self.patch = int(config.get("patch_size", 14))
-        self.slice_mode = bool(config.get("slice_mode", True))
-        self.use_image_id = bool(config.get("use_image_id", False))
-        self.query_num = int(config.get("image_feature_size", 64))
-        self.mean = np.asarray(config.get("norm_mean", [0.5, 0.5, 0.5]), dtype=np.float32)
-        self.std = np.asarray(config.get("norm_std", [0.5, 0.5, 0.5]), dtype=np.float32)
-        self.vocab = vocab
-
-    def find_best_resize(self, size: Tuple[float, float], allow_upscale: bool = False) -> Tuple[int, int]:
-        width, height = size
-        if width * height > self.scale_resolution**2 or allow_upscale:
-            r = width / height
-            height = int(self.scale_resolution / math.sqrt(r))
-            width = int(height * r)
-        return ensure_divide(width, self.patch), ensure_divide(height, self.patch)
-
-    def refine_size(self, size: Tuple[int, int], grid: Sequence[int]) -> Tuple[int, int]:
-        width, height = size
-        grid_x, grid_y = grid
-        best = self.find_best_resize((ensure_divide(width, grid_x) / grid_x, ensure_divide(height, grid_y) / grid_y), allow_upscale=True)
-        return best[0] * grid_x, best[1] * grid_y
-
-    def sliced_grid(self, size: Tuple[int, int], max_slice_nums: int) -> Optional[List[int]]:
-        width, height = size
-        log_ratio = math.log(width / height)
-        multiple = min(math.ceil(width * height / self.scale_resolution**2), max_slice_nums)
-        if multiple <= 1:
-            return None
-        candidates = []
-        for count in (multiple - 1, multiple, multiple + 1):
-            if count == 1 or count > max_slice_nums:
-                continue
-            candidates.extend([m, count // m] for m in range(1, count + 1) if count % m == 0)
-        best, error = [1, 1], float("inf")
-        for grid in candidates:
-            e = abs(log_ratio - math.log(grid[0] / grid[1]))
-            if e < error:
-                best, error = grid, e
-        return best
-
-    def crops(self, image: Image.Image, max_slice_nums: int) -> List[Image.Image]:
-        if not self.slice_mode:
-            return [image]
-        grid = self.sliced_grid(image.size, max_slice_nums)
-        if grid is None:
-            return [image.resize(self.find_best_resize(image.size, allow_upscale=True), resample=Image.Resampling.BICUBIC)]
-        source = image.copy().resize(self.find_best_resize(image.size), resample=Image.Resampling.BICUBIC)
-        refine = image.resize(self.refine_size(image.size, grid), resample=Image.Resampling.BICUBIC)
-        width, height = refine.size
-        step_x, step_y = int(width / grid[0]), int(height / grid[1])
-        out = [source]
-        for top in range(0, height, step_y):
-            for left in range(0, width, step_x):
-                out.append(refine.crop((left, top, left + step_x, top + step_y)))
-        return out
-
-    def pixels(self, crop: Image.Image) -> np.ndarray:
-        hwc = np.asarray(crop, dtype=np.float32) / 255
-        hwc = (hwc - self.mean) / self.std
-        return patchify_crop(np.ascontiguousarray(hwc.transpose(2, 0, 1)), self.patch)
-
-    def placeholder(self, size: Tuple[int, int], index: int, max_slice_nums: int, use_image_id: bool) -> str:
-        v = self.vocab
-        out = v.IMAGE_START.text + v.UNK.text * self.query_num + v.IMAGE_END.text
-        if use_image_id:
-            out = f"{v.IMAGE_ID_START.text}{index}{v.IMAGE_ID_END.text}" + out
-        if self.slice_mode:
-            grid = self.sliced_grid(size, max_slice_nums)
-            if grid is not None:
-                piece = v.SLICE_START.text + v.UNK.text * self.query_num + v.SLICE_END.text
-                out += "\n".join(piece * grid[0] for _ in range(grid[1]))
-        return out
-
-
-class ClassicMiniCPMPreprocessor(Preprocessor):
-    model_types = ("minicpmv", "minicpmo")
-    encoders = (ENCODER_VISION_RESAMPLER,)
-    media_tokens = ("IMAGE_START", "SLICE_START")
-
-    def setup(self) -> None:
-        image_config = self.image_config or read_json(self.model_dir / "preprocessor_config.json")
-        self.slicer = ClassicSlicer(image_config, self.vocab)
-        self.version = float(self.config.get("version", image_config.get("version", 2.6)) or 2.6)
-        vision = self.vision_config
-        self.patch = int(vision.get("patch_size", self.config.get("patch_size", 14)))
-        image_size = int(vision.get("image_size", self.config.get("image_size", 448)))
-        self.num_patches_per_side = image_size // int(self.config.get("patch_size", self.patch))
-        self.embed_dim = int(self.text_config.get("hidden_size", self.config.get("hidden_size")))
-
-    def convert_image(self, image: Any) -> np.ndarray:
-        # The remote processor drops alpha with ``convert("RGB")`` instead of compositing it.
-        return np.array(image.convert("RGB")) if isinstance(image, Image.Image) else to_rgb(image)
-
-    def prepare(self, text: str, images: Sequence[Any] = (), videos: Sequence[Any] = ()) -> PreparedPrompt:
-        images = [self.convert_image(image) for image in images]
-        return super().prepare(text, images, videos)
-
-    def template_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Content lists flatten like MiniCPM-V's ``chat()``: media become tag lines joined to the text by newlines."""
-        flat = []
-        for message in messages:
-            content = message.get("content")
-            if isinstance(content, list):
-                parts = []
-                for item in content:
-                    kind = item.get("type")
-                    if kind == "image":
-                        parts.append(IMAGE_SLOT)
-                    elif kind == "video":
-                        if self.version < 4.5:
-                            raise VisionInputError(f"{self.config.get('model_type')} {self.version} does not take videos")
-                        parts.append(VIDEO_SLOT)
-                    elif kind == "text":
-                        parts.append(item.get("text", ""))
-                content = "\n".join(parts)
-            flat.append({**message, "content": content})
-        return flat
-
-    def render(self, messages, tools=None, add_generation_prompt: bool = True, **kwargs: Any) -> RenderedPrompt:
-        """The slots become the media tags, unmarked: template-written, so ``expand`` replaces them."""
-        rendered = super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
-        return RenderedPrompt(rendered.text.replace(IMAGE_SLOT, IMAGE_TAG).replace(VIDEO_SLOT, VIDEO_TAG))
-
-    def expand(self, text: str, images: List[np.ndarray], videos: List[Video]) -> Tuple[str, Dict[str, Any]]:
-        if not images and not videos:
-            return text, {}
-        tag_re = re.compile(f"(?<!{MARK_START})({re.escape(IMAGE_TAG)}|{re.escape(VIDEO_TAG)})")
-        tags = tag_re.findall(text)
-        self.expect_counts(tags.count(IMAGE_TAG), len(images), "image")
-        self.expect_counts(tags.count(VIDEO_TAG), len(videos), "video")
-        max_slice_nums, use_image_id = self.slicer.max_slice_nums, self.slicer.use_image_id
-        visual: List[np.ndarray] = []
-        temporal_ids: Optional[List[List[int]]] = None
-        if videos:
-            if self.version < 4.5:
-                raise VisionInputError(f"{self.config.get('model_type')} {self.version} does not take videos")
-            # MiniCPM-V 4.5 video recipe: frames are unsliced images grouped six per temporal id run; a still image is
-            # its own group with id -1.
-            max_slice_nums, use_image_id = 1, False
-            temporal_ids = []
-            image_iter, video_iter = iter(images), iter(videos)
-            for tag in tags:
-                if tag == IMAGE_TAG:
-                    visual.append(next(image_iter))
-                    temporal_ids.append([-1])
-                    continue
-                frames = next(video_iter).frames
-                visual.extend(frames)
-                temporal_ids.extend(list(range(s, min(s + TEMPORAL_GROUP, len(frames)))) for s in range(0, len(frames), TEMPORAL_GROUP))
-            frame_counts = iterate([len(v) for v in videos], "video")
-            text = tag_re.sub(lambda m: IMAGE_TAG * frame_counts() if m.group(1) == VIDEO_TAG else m.group(1), text)
-        else:
-            visual = images
-        # Crops, in the remote processor's order (temporal groups interleave their frames' crops).
-        pil_images = [Image.fromarray(v) for v in visual]
-        groups = [[-1]] * len(pil_images) if temporal_ids is None else temporal_ids
-        crops: List[np.ndarray] = []
-        sizes: List[Tuple[int, int]] = []
-        skip: set = set()
-        start = 0
-        for group in groups:
-            per_frame = [self.slicer.crops(f, max_slice_nums) for f in pil_images[start : start + len(group)]]
-            for crop_index in range(len(per_frame[0])):
-                for frame_crops in per_frame:
-                    crop = frame_crops[crop_index]
-                    crops.append(self.slicer.pixels(crop))
-                    sizes.append((crop.size[1] // self.slicer.patch, crop.size[0] // self.slicer.patch))
-            skip.update(range(start + 1, start + len(group)))
-            start += len(group)
-        # Placeholders: later frames of a temporal group share the first frame's.
-        chunks = re.split(f"(?<!{MARK_START}){re.escape(IMAGE_TAG)}", text)
-        final = ""
-        for i, image in enumerate(pil_images):
-            if i in skip:
-                final += chunks[i].strip()
-            else:
-                final += chunks[i] + self.slicer.placeholder(image.size, i, max_slice_nums, use_image_id)
-        final += chunks[-1]
-        features: Dict[str, Any] = {"pixel_values": crops, "tgt_sizes": np.asarray(sizes, dtype=np.int64).reshape(-1, 2)}
-        if temporal_ids is not None:
-            features["temporal_ids"] = temporal_ids
-        return final, features
-
-    def image_bounds(self, ids: np.ndarray) -> np.ndarray:
-        v = self.vocab
-        starts = np.flatnonzero((ids == int(v.IMAGE_START)) | (ids == int(v.SLICE_START))) + 1
-        ends = np.flatnonzero((ids == int(v.IMAGE_END)) | (ids == int(v.SLICE_END)))
-        count = min(len(starts), len(ends))
-        return np.stack([starts[:count], ends[:count]], axis=1) if count else np.zeros((0, 2), dtype=np.int64)
-
-    def plan(self, ids: np.ndarray, features: Dict[str, Any]) -> PreparedPrompt:
-        bounds = self.image_bounds(ids)
-        features["image_bound"] = bounds
-        crops = features.get("pixel_values")
-        if not crops:
-            if bounds.size:
-                raise VisionInputError("The prompt holds image spans but no image was given")
-            return PreparedPrompt(ids, features=features)
-        sizes = np.asarray(features["tgt_sizes"], dtype=np.int64).reshape(-1, 2)
-        temporal_ids = features.get("temporal_ids") or [[-1]] * len(crops)
-        if sum(len(g) for g in temporal_ids) != len(crops):
-            raise VisionInputError("Temporal groups do not cover the crops")
-        if bounds.shape[0] != len(temporal_ids):
-            raise VisionInputError(f"The prompt holds {bounds.shape[0]} image spans for {len(temporal_ids)} resampled crops")
-        targets = []
-        for start, end in bounds:
-            if end - start != self.slicer.query_num:
-                raise VisionInputError(f"An image span holds {end - start} tokens, the resampler makes {self.slicer.query_num}")
-            targets.append(np.arange(start, end))
-        job = VisionJob(self.encoder_inputs(crops, sizes, temporal_ids), np.concatenate(targets), "image", ENCODER_VISION_RESAMPLER)
-        return PreparedPrompt(ids, jobs=[job], features=features)
-
-    def encoder_inputs(self, crops: List[np.ndarray], sizes: np.ndarray, temporal_ids: List[List[int]]) -> Dict[str, np.ndarray]:
-        """The padded NaViT batch and the resampler's keys: ``feature_index`` maps each resampler row's keys to rows of
-        the flattened vision output [crops * longest] (-1: zero padding)."""
-        patches = sizes[:, 0] * sizes[:, 1]
-        longest = int(patches.max())
-        width = max(c.shape[-1] for c in crops)
-        pixel_values = np.zeros((len(crops), 3, self.patch, width), dtype=np.float32)
-        mask = np.zeros((len(crops), 1, longest), dtype=np.float32)
-        for i, crop in enumerate(crops):
-            pixel_values[i, :, :, : crop.shape[-1]] = crop
-            mask[i, 0, : patches[i]] = 1.0
-        rows = max(len(g) for g in temporal_ids) * longest
-        feature_index = np.full((len(temporal_ids), rows), -1, dtype=np.int64)
-        pos_embed = np.zeros((rows, len(temporal_ids), self.embed_dim), dtype=np.float32)
-        padding = np.ones((len(temporal_ids), rows), dtype=bool)
-        start = 0
-        for g, group in enumerate(temporal_ids):
-            group_ids = np.asarray(group, dtype=np.int64)
-            temporal = sincos_1d(self.embed_dim, np.maximum(group_ids, 0)).astype(np.float32)
-            temporal[group_ids < 0] = 0.0
-            for k in range(len(group)):
-                crop = start + k
-                h, w = sizes[crop]
-                row0 = k * longest
-                feature_index[g, row0 : row0 + h * w] = crop * longest + np.arange(h * w)
-                pos_embed[row0 : row0 + h * w, g] = sincos_2d(self.embed_dim, int(h), int(w)).reshape(h * w, -1) + temporal[k]
-                padding[g, row0 : row0 + h * w] = False
-            start += len(group)
-        return {
-            "pixel_values": pixel_values,
-            "patch_attention_mask": mask,
-            "position_ids": classic_position_ids(sizes, longest, self.num_patches_per_side),
-            "feature_index": feature_index,
-            "pos_embed": pos_embed,
-            "key_padding_mask": padding,
-        }
-
-
-# ================================================================================================= native
-SMALL_FONT_PX = 12.0
-DENSE_GLYPHS_PER_KPX = 2.0
-TINY_PIXELS = 6272
-TINY_RESOLUTION = 84
-
-
-def otsu_threshold(gray: np.ndarray) -> int:
-    """OpenCV's ``THRESH_OTSU`` threshold of a ``uint8`` image (``getThreshVal_Otsu_8u``, step for step)."""
-    hist = np.bincount(gray.reshape(-1), minlength=256).astype(np.float64)
-    scale = 1.0 / gray.size
-    mu = float(np.dot(np.arange(256), hist)) * scale
-    q1 = mu1 = max_sigma = 0.0
-    best = 0
-    eps = float(np.finfo(np.float32).eps)
-    for i in range(256):
-        p = hist[i] * scale
-        mu1 *= q1
-        q1 += p
-        q2 = 1.0 - q1
-        if min(q1, q2) < eps or max(q1, q2) > 1.0 - eps:
-            continue
-        mu1 = (mu1 + i * p) / q1
-        mu2 = (mu - q1 * mu1) / q2
-        sigma = q1 * q2 * (mu1 - mu2) ** 2
-        if sigma > max_sigma:
-            max_sigma, best = sigma, i
-    return best
-
-
-def adaptive_upsize_resolution(image: np.ndarray, scale_resolution: int) -> Optional[int]:
-    """MiniCPM-OCR ``adaptive_upsize_resolution`` for a ``uint8`` [H, W, C] image: ``scale_resolution`` for small dense
-    text, ``TINY_RESOLUTION`` for tiny images, else ``None`` (keep native). Glyphs are the 8-connected components of the
-    Otsu-binarized image."""
-    from scipy import ndimage
-
-    height, width = image.shape[:2]
-    if height <= 0 or width <= 0:
-        return None
-    rgb = image.astype(np.int32)
-    gray = ((rgb[..., 0] * 19595 + rgb[..., 1] * 38470 + rgb[..., 2] * 7471 + 32768) >> 16).astype(np.uint8)
-    foreground = gray <= otsu_threshold(gray)
-    if foreground.mean() > 0.5:
-        foreground = ~foreground
-    labels, count = ndimage.label(foreground, structure=np.ones((3, 3), dtype=bool))
-    heights = []
-    if count:
-        areas = np.bincount(labels.reshape(-1), minlength=count + 1)
-        for label, box in enumerate(ndimage.find_objects(labels), start=1):
-            if box is None:
-                continue
-            h, w = box[0].stop - box[0].start, box[1].stop - box[1].start
-            if areas[label] < 3 or h < 2 or w >= 0.9 * width or h >= 0.9 * height:
-                continue
-            heights.append(h)
-    font_px = float(np.median(heights)) if heights else 0.0
-    density = len(heights) * 1000.0 / (width * height)
-    if 0 < font_px <= SMALL_FONT_PX and density >= DENSE_GLYPHS_PER_KPX:
-        return scale_resolution
-    if height * width < TINY_PIXELS:
-        return TINY_RESOLUTION
-    return None
-
-
-class NativeSlicer:
-    """``MiniCPMV4_6ImageProcessor`` / ``MiniCPMOcrImageProcessor`` / ``MiniCPMV4_6VideoProcessor`` slicing.
-    Sizes are (height, width)."""
-
-    def __init__(self, config: Dict[str, Any], default_downsample: str = "16x"):
+    def __init__(self, config: Dict[str, Any]):
         self.pixels = PixelConfig.from_dict(config)
         self.max_slice_nums = int(self.pixels.get("max_slice_nums", 9))
         self.scale_resolution = int(self.pixels.get("scale_resolution", 448))
         self.patch = int(self.pixels.get("patch_size", 14))
         self.slice_mode = bool(self.pixels.get("slice_mode", True))
-        self.downsample_mode = str(self.pixels.get("downsample_mode", default_downsample))
+        self.downsample_mode = str(self.pixels.get("downsample_mode", "16x"))
         self.use_image_id = bool(self.pixels.get("use_image_id", True))
-        self.small_image_upsize = str(self.pixels.get("small_image_upsize", "always"))
         self.stack_frames = int(self.pixels.get("stack_frames", 1))
         self.token_divisor = 4 if self.downsample_mode == "4x" else 16
         self.merge_factor = 2 if self.downsample_mode == "4x" else 4
@@ -490,16 +120,12 @@ class NativeSlicer:
                         best = [rows, cols]
         return best
 
-    def crops(self, image: np.ndarray, adaptive: bool = False) -> Tuple[List[np.ndarray], List[int]]:
+    def crops(self, image: np.ndarray) -> Tuple[List[np.ndarray], List[int]]:
         """``uint8`` HWC -> (crops as ``uint8`` HWC: source first, then slices row-major; grid [rows, cols] or [0, 0])."""
         size = image.shape[:2]
         grid = self.sliced_grid(size) if self.slice_mode else None
-        resolution, upscale = self.scale_resolution, grid is None and self.small_image_upsize == "always"
-        if adaptive and grid is None and self.small_image_upsize == "adaptive":
-            chosen = adaptive_upsize_resolution(image, self.scale_resolution)
-            resolution, upscale = chosen or self.scale_resolution, chosen is not None
         if self.pixels.do_resize:
-            h, w = self.find_best_resize(size, resolution, upscale)
+            h, w = self.find_best_resize(size, self.scale_resolution, allow_upscale=grid is None)
             out = [resize(image, h, w, self.pixels.resample)]
         else:
             out = [image]
@@ -511,56 +137,32 @@ class NativeSlicer:
         rows, cols = grid
         ph, pw = refine.shape[0] // rows, refine.shape[1] // cols
         slices = [refine[i : i + ph, j : j + pw] for i in range(0, refine.shape[0], ph) for j in range(0, refine.shape[1], pw)]
-        if adaptive and self.small_image_upsize == "adaptive":
-            slices = [self.tile_size(image, grid, k // cols, k % cols, tile) for k, tile in enumerate(slices)]
         return out + slices, grid
-
-    def tile_size(self, image: np.ndarray, grid, row: int, col: int, base: np.ndarray) -> np.ndarray:
-        """MiniCPM-OCR ``_resolve_tile_size``: a slice cell at its adaptive resolution when that costs fewer tokens."""
-        height, width = image.shape[:2]
-        rows, cols = grid
-        cell = image[round(height * row / rows) : round(height * (row + 1) / rows), round(width * col / cols) : round(width * (col + 1) / cols)]
-        ch, cw = cell.shape[:2]
-        if ch < 1 or cw < 1 or ch * cw > self.scale_resolution**2:
-            return base
-        resolution = adaptive_upsize_resolution(cell, self.scale_resolution)
-        if resolution == self.scale_resolution:
-            return base
-        th, tw = self.find_best_resize((ch, cw), resolution or self.scale_resolution, allow_upscale=resolution is not None)
-        if th * tw >= base.shape[0] * base.shape[1]:
-            return base
-        if (th, tw) == (ch, cw):
-            return cell
-        return resize(np.ascontiguousarray(cell), th, tw, BICUBIC)
 
     def process(self, crop: np.ndarray) -> Tuple[np.ndarray, Tuple[int, int]]:
         chw = self.pixels.pixels(crop)
         return patchify_crop(chw, self.patch), (chw.shape[1] // self.patch, chw.shape[2] // self.patch)
 
 
-class NativeMiniCPMPreprocessor(Preprocessor):
-    """MiniCPM-V 4.6 (1-D positions) and MiniCPM-OCR (three equal position rows)."""
-
-    model_types = ("minicpmv4_6", "minicpm_ocr")
-    encoders = (ENCODER_VISION,)
-    #: Whether videos get ``<image_id>`` prefixes too (4.7 drops them).
-    video_ids = True
+# ------------------------------------------------------------------------------------------------- preprocessor
+class MiniCPMV4_7Preprocessor(Preprocessor):
 
     def setup(self) -> None:
-        default = "4x" if self.config.get("model_type") == "minicpm_ocr" else "16x"
-        self.image = NativeSlicer(self.image_config, default)
-        self.video = NativeSlicer({**self.image_config, **self.video_config}, default)
-        self.position_rows = 0 if self.config.get("model_type") == "minicpmv4_6" else 3
+        self.image = Slicer(self.image_config)
+        self.video = Slicer({**self.image_config, **self.video_config})
         vision = self.vision_config
         self.num_patches_per_side = int(vision.get("image_size", 980)) // int(vision.get("patch_size", 14))
         window = vision.get("window_kernel_size") or [2, 2]
         merge = self.config.get("merge_kernel_size") or [2, 2]
         self.window_kernel = int(window[0] if isinstance(window, (list, tuple)) else window)
         self.merge_kernel = int(merge[0] if isinstance(merge, (list, tuple)) else merge)
+        c = self.config
+        self.markers = (c.get("slice_start_id"), c.get("slice_end_id"), c.get("image_start_id"), c.get("image_end_id"), c.get("newline_id"))
+        self.merge_factor = 2 if c.get("downsample_mode", self.image.downsample_mode) == "4x" else 4
 
     # ------------------------------------------------------------------------ pixels
     def process_image(self, image: np.ndarray) -> Tuple[List[np.ndarray], List[Tuple[int, int]], List[int]]:
-        crops, grid = self.image.crops(image, adaptive=True)
+        crops, grid = self.image.crops(image)
         processed = [self.image.process(c) for c in crops]
         return [p for p, _ in processed], [s for _, s in processed], grid
 
@@ -650,7 +252,8 @@ class NativeMiniCPMPreprocessor(Preprocessor):
                 grids_videos=np.asarray(grids, dtype=np.int64).reshape(-1, 2),
                 num_frames_per_video=frames,
             )
-            replacements[video_pad] = iterate(self.with_ids(expansions, self.video.use_image_id and self.video_ids), "video")
+            # Video frames take no ``<image_id>`` (``MiniCPMV4_7Processor``).
+            replacements[video_pad] = iterate(expansions, "video")
         text, counts = self.replace_unmarked(text, replacements)
         self.expect_counts(counts.get(image_pad, 0), len(images), "image")
         self.expect_counts(counts.get(video_pad, 0), len(videos), "video")
@@ -668,7 +271,7 @@ class NativeMiniCPMPreprocessor(Preprocessor):
             inputs["window_index"] = window_index(height, width, self.window_kernel)
         return inputs
 
-    def crop_jobs(self, ids: np.ndarray, token: str, pixels: Any, sizes: np.ndarray, slicer: NativeSlicer, modality: str) -> List[VisionJob]:
+    def crop_jobs(self, ids: np.ndarray, token: str, pixels: Any, sizes: np.ndarray, slicer: Slicer, modality: str) -> List[VisionJob]:
         spans = runs(ids == int(self.vocab[token]))
         if len(spans) != len(sizes):
             raise VisionInputError(f"The prompt holds {len(spans)} {modality} runs for {len(sizes)} crops")
@@ -698,29 +301,12 @@ class NativeMiniCPMPreprocessor(Preprocessor):
         return PreparedPrompt(ids, positions, offsets, jobs, features=features)
 
     def positions(self, ids: np.ndarray, image_sizes: np.ndarray, video_sizes: np.ndarray) -> Tuple[np.ndarray, Any]:
-        return self.text_positions(ids.shape[0]), 0
-
-
-class MiniCPMV4_7Preprocessor(NativeMiniCPMPreprocessor):
-    """MiniCPM-V 4.7: canvas M-RoPE (a thumbnail stretched over its slices, markers pinned to the canvas edges)."""
-
-    model_types = ("minicpmv4_7",)
-    video_ids = False
-
-    def setup(self) -> None:
-        super().setup()
-        self.position_rows = 3
-        c = self.config
-        self.markers = (c.get("slice_start_id"), c.get("slice_end_id"), c.get("image_start_id"), c.get("image_end_id"), c.get("newline_id"))
-        self.merge_factor = 2 if c.get("downsample_mode", self.image.downsample_mode) == "4x" else 4
-
-    def positions(self, ids: np.ndarray, image_sizes: np.ndarray, video_sizes: np.ndarray) -> Tuple[np.ndarray, Any]:
         if not image_sizes.size and not video_sizes.size:
-            return self.text_positions(ids.shape[0]), np.zeros(3, dtype=np.int64)
+            return self.text_positions(ids.shape[0]), np.zeros(self.position_rows, dtype=np.int64)
         pos, delta = canvas_positions(
             ids, int(self.vocab.IMAGE_PAD), int(self.vocab.VIDEO_PAD), self.markers, image_sizes, video_sizes, self.merge_factor
         )
-        return pos, np.full(3, delta, dtype=np.int64)
+        return pos, np.full(self.position_rows, delta, dtype=np.int64)
 
 
 # ------------------------------------------------------------------------------------------------- canvas M-RoPE

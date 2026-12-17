@@ -33,10 +33,11 @@ import pytest
 from build_fixtures import TINY_MODELS, fixtures_dir
 from media import request
 
+from src.engine.openvino.vlm.architecture import Architecture, LMHead, UnsupportedModelError
 from src.engine.openvino.vlm.ir import ir_path
 from src.engine.openvino.vlm.errors import ContextLengthError
 from src.engine.openvino.vlm.kv_cache import GIB, CacheMemoryError, DeviceMemory, derive_max_model_len
-from src.engine.openvino.vlm.paged import PagedLanguageModel, PagedStep, _find_lm_head, prepare_model_for_paged_attention
+from src.engine.openvino.vlm.paged import PagedLanguageModel, PagedStep, prepare_model_for_paged_attention
 from src.engine.openvino.vlm.pipeline import VLMPipeline
 from src.engine.openvino.vlm.preprocess.media import Video
 
@@ -46,38 +47,52 @@ PLENTY = DeviceMemory(64 * GIB)
 MAX_LEN = 4096  # what the tests reserve unless they say otherwise (capped at the tiny config's own limit)
 F32 = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
 MODELS = tuple(TINY_MODELS)
-HYBRID = ("qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe", "minicpmv4_6", "minicpmv4_7", "minicpm_ocr", "lfm3_vl", "lfm3_omni")
-QSA = ("qwen4", "qwen4_exp", "qwen4_moe")
+
+# Fixture names: the architecture (its transformers class) and, where one architecture has several tiny exports, a tag.
+QWEN3_VL = "Qwen3VLForConditionalGeneration"
+QWEN3_5 = "Qwen3_5ForConditionalGeneration"
+QWEN3_5_MOE = "Qwen3_5MoeForConditionalGeneration"
+QWEN4 = "Qwen4ForConditionalGeneration"
+QWEN4_EXP = "Qwen4ExpForConditionalGeneration"
+QWEN4_MOE = "Qwen4MoeForConditionalGeneration"
+GEMMA4 = "Gemma4ForConditionalGeneration"
+GEMMA4_31B = "Gemma4ForConditionalGeneration-31B"
+GEMMA4_MOE = "Gemma4ForConditionalGeneration-MoE"
+GEMMA4_UNIFIED = "Gemma4UnifiedForConditionalGeneration"
+MUSE = "MuseGlimmerForConditionalGeneration"
+MINICPMV4_7 = "MiniCPMV4_7ForConditionalGeneration"
+LFM3_VL = "Lfm3VlForConditionalGeneration"
+LFM3_OMNI = "Lfm3OmniForConditionalGeneration"
+
+HYBRID = (QWEN3_5, QWEN3_5_MOE, QWEN4, QWEN4_EXP, QWEN4_MOE, MINICPMV4_7, LFM3_VL, LFM3_OMNI)
+QSA = (QWEN4, QWEN4_EXP, QWEN4_MOE)
+GEMMA = (GEMMA4, GEMMA4_31B, GEMMA4_MOE, GEMMA4_UNIFIED)
 
 # ------------------------------------------------------------------------------------------ expectations
-#: Paged ops left by ``SDPAToPagedAttention``, from each tiny config's layer types. Gemma 4 shares the KV of its last
-#: layer (three attention ops, two caches); the Qwen4 experimental / MoE exports add an n-gram conv.
+#: Paged ops left by ``SDPAToPagedAttention``, from each tiny config's layer types. Gemma 4 E2B shares the KV of its
+#: last layer (three attention ops, two caches); the Qwen4 experimental / MoE exports add an n-gram conv.
 PAGED_OPS = {
-    "qwen3_vl": {"PagedAttentionExtension": 2},
-    "qwen3_5": {"PagedAttentionExtension": 1, "PagedCausalConv1D": 3, "PagedGatedDeltaNet": 3},
-    "qwen3_5_moe": {"PagedAttentionExtension": 1, "PagedCausalConv1D": 3, "PagedGatedDeltaNet": 3},
-    "qwen4": {"PagedSparseAttention": 2, "PagedQSAIndexer": 2, "PagedCausalConv1D": 6, "PagedGatedDeltaNet": 6},
-    "qwen4_exp": {"PagedSparseAttention": 2, "PagedQSAIndexer": 2, "PagedCausalConv1D": 7, "PagedGatedDeltaNet": 6},
-    "qwen4_moe": {"PagedSparseAttention": 2, "PagedQSAIndexer": 2, "PagedCausalConv1D": 7, "PagedGatedDeltaNet": 6},
-    "gemma4": {"PagedAttentionExtension": 3},
-    "muse_glimmer": {"PagedAttentionExtension": 4},
-    "minicpmv4_6": {"PagedAttentionExtension": 1, "PagedCausalConv1D": 1, "PagedGatedDeltaNet": 1},
-    "minicpmv4_7": {"PagedAttentionExtension": 1, "PagedCausalConv1D": 3, "PagedGatedDeltaNet": 3},
-    "minicpm_ocr": {"PagedAttentionExtension": 1, "PagedCausalConv1D": 3, "PagedGatedDeltaNet": 3},
-    "minicpmv": {"PagedAttentionExtension": 2},
-    "minicpmv4_5": {"PagedAttentionExtension": 2},
-    "minicpmo": {"PagedAttentionExtension": 1},
-    "lfm3_vl": {"PagedAttentionExtension": 3, "PagedCausalConv1D": 4},
-    "lfm3_omni": {"PagedAttentionExtension": 3, "PagedCausalConv1D": 4},
+    QWEN3_VL: {"PagedAttentionExtension": 2},
+    QWEN3_5: {"PagedAttentionExtension": 1, "PagedCausalConv1D": 3, "PagedGatedDeltaNet": 3},
+    QWEN4: {"PagedSparseAttention": 2, "PagedQSAIndexer": 2, "PagedCausalConv1D": 6, "PagedGatedDeltaNet": 6},
+    QWEN4_EXP: {"PagedSparseAttention": 2, "PagedQSAIndexer": 2, "PagedCausalConv1D": 7, "PagedGatedDeltaNet": 6},
+    GEMMA4: {"PagedAttentionExtension": 3},
+    GEMMA4_31B: {"PagedAttentionExtension": 2},
+    GEMMA4_MOE: {"PagedAttentionExtension": 2},
+    GEMMA4_UNIFIED: {"PagedAttentionExtension": 4},
+    MUSE: {"PagedAttentionExtension": 4},
+    MINICPMV4_7: {"PagedAttentionExtension": 1, "PagedCausalConv1D": 3, "PagedGatedDeltaNet": 3},
+    LFM3_VL: {"PagedAttentionExtension": 3, "PagedCausalConv1D": 4},
 }
 
 #: f32 cache inputs: (prefix, shape of one block / one row) -> count. KV blocks are [kv_heads, 32 tokens, head_dim];
 #: QSA index caches are [1, 32, index_dim], [blocks_per_rope=8, 32] and [1, 8, index_dim]; conv tables
-#: [channels, kernel - 1]; gated-delta tables [heads, key_dim, value_dim].
+#: [channels, kernel - 1]; gated-delta tables [heads, key_dim, value_dim]. Gemma 4's sliding and full layers have
+#: their own head counts and dims.
 CACHES = {
-    "qwen3_vl": {("key_cache", (4, 32, 32)): 2, ("value_cache", (4, 32, 32)): 2},
-    "qwen3_5": {("key_cache", (1, 32, 16)): 1, ("value_cache", (1, 32, 16)): 1, ("conv_state_table", (96, 4)): 3, ("gated_delta_state_table", (2, 16, 16)): 3},
-    "qwen4": {
+    QWEN3_VL: {("key_cache", (4, 32, 32)): 2, ("value_cache", (4, 32, 32)): 2},
+    QWEN3_5: {("key_cache", (1, 32, 16)): 1, ("value_cache", (1, 32, 16)): 1, ("conv_state_table", (96, 4)): 3, ("gated_delta_state_table", (2, 16, 16)): 3},
+    QWEN4: {
         ("key_cache", (2, 32, 64)): 2,
         ("value_cache", (2, 32, 64)): 2,
         ("index_key_cache", (1, 32, 16)): 2,
@@ -86,67 +101,59 @@ CACHES = {
         ("conv_state_table", (80, 4)): 6,
         ("gated_delta_state_table", (6, 8, 8)): 6,
     },
-    "gemma4": {("key_cache", (1, 32, 8)): 1, ("value_cache", (1, 32, 8)): 1, ("key_cache", (1, 32, 16)): 1, ("value_cache", (1, 32, 16)): 1},
-    "muse_glimmer": {("key_cache", (2, 32, 16)): 4, ("value_cache", (2, 32, 16)): 4},
-    "minicpmv4_6": {("key_cache", (2, 32, 32)): 1, ("value_cache", (2, 32, 32)): 1, ("conv_state_table", (256, 2)): 1, ("gated_delta_state_table", (8, 16, 16)): 1},
-    "minicpmv4_7": {("key_cache", (1, 32, 32)): 1, ("value_cache", (1, 32, 32)): 1, ("conv_state_table", (64, 4)): 3, ("gated_delta_state_table", (4, 8, 8)): 3},
-    "minicpmv": {("key_cache", (2, 32, 128)): 2, ("value_cache", (2, 32, 128)): 2},
-    "minicpmv4_5": {("key_cache", (1, 32, 32)): 2, ("value_cache", (1, 32, 32)): 2},
-    "minicpmo": {("key_cache", (4, 32, 6)): 1, ("value_cache", (4, 32, 6)): 1},
-    "lfm3_vl": {("key_cache", (2, 32, 8)): 3, ("value_cache", (2, 32, 8)): 3, ("conv_state_table", (16, 7)): 4},
+    GEMMA4: {("key_cache", (1, 32, 8)): 1, ("value_cache", (1, 32, 8)): 1, ("key_cache", (1, 32, 16)): 1, ("value_cache", (1, 32, 16)): 1},
+    GEMMA4_31B: {("key_cache", (16, 32, 4)): 1, ("value_cache", (16, 32, 4)): 1, ("key_cache", (4, 32, 4)): 1, ("value_cache", (4, 32, 4)): 1},
+    GEMMA4_MOE: {("key_cache", (2, 32, 4)): 2, ("value_cache", (2, 32, 4)): 2},
+    GEMMA4_UNIFIED: {("key_cache", (2, 32, 16)): 3, ("value_cache", (2, 32, 16)): 3, ("key_cache", (1, 32, 32)): 1, ("value_cache", (1, 32, 32)): 1},
+    MUSE: {("key_cache", (2, 32, 16)): 4, ("value_cache", (2, 32, 16)): 4},
+    MINICPMV4_7: {("key_cache", (1, 32, 32)): 1, ("value_cache", (1, 32, 32)): 1, ("conv_state_table", (64, 4)): 3, ("gated_delta_state_table", (4, 8, 8)): 3},
+    LFM3_VL: {("key_cache", (2, 32, 8)): 3, ("value_cache", (2, 32, 8)): 3, ("conv_state_table", (16, 7)): 4},
 }
-CACHES["qwen3_5_moe"] = CACHES["qwen3_5"]
-CACHES["qwen4_exp"] = {**CACHES["qwen4"], ("conv_state_table", (512, 10)): 1}
-CACHES["qwen4_moe"] = CACHES["qwen4_exp"]
-CACHES["minicpm_ocr"] = CACHES["minicpmv4_7"]
-CACHES["lfm3_omni"] = CACHES["lfm3_vl"]
+CACHES[QWEN4_EXP] = {**CACHES[QWEN4], ("conv_state_table", (512, 10)): 1}
 
 #: Hand-computed bytes of one KV block and of one sequence's linear-attention row at f32 (4 bytes an element).
 KV_BLOCK_BYTES = {
-    "qwen3_vl": 2 * 2 * 4 * 32 * 32 * 4,  # 2 layers x (K, V) x 4 heads x 32 tokens x 32 dims
-    "qwen3_5": 2 * 1 * 32 * 16 * 4,
-    "qwen4": 2 * (2 * 2 * 32 * 64 + 32 * 16 + 8 * 32 + 8 * 16) * 4,  # 2 indexed layers x (K + V + 3 QSA caches)
-    "gemma4": 2 * 32 * (8 + 16) * 4,  # sliding layer head_dim 8, full layer 16; the third layer reuses the second
-    "muse_glimmer": 4 * 2 * 2 * 32 * 16 * 4,
-    "minicpmv4_6": 2 * 2 * 32 * 32 * 4,
-    "minicpmv4_7": 2 * 32 * 32 * 4,
-    "minicpmv": 2 * 2 * 2 * 32 * 128 * 4,
-    "minicpmv4_5": 2 * 2 * 32 * 32 * 4,
-    "minicpmo": 2 * 4 * 32 * 6 * 4,
-    "lfm3_vl": 3 * 2 * 2 * 32 * 8 * 4,
+    QWEN3_VL: 2 * 2 * 4 * 32 * 32 * 4,  # 2 layers x (K, V) x 4 heads x 32 tokens x 32 dims
+    QWEN3_5: 2 * 1 * 32 * 16 * 4,
+    QWEN4: 2 * (2 * 2 * 32 * 64 + 32 * 16 + 8 * 32 + 8 * 16) * 4,  # 2 indexed layers x (K + V + 3 QSA caches)
+    QWEN4_EXP: 2 * (2 * 2 * 32 * 64 + 32 * 16 + 8 * 32 + 8 * 16) * 4,  # the n-gram conv is a row, not a block
+    GEMMA4: 2 * 32 * (8 + 16) * 4,  # sliding layer head_dim 8, full layer 16; the third layer reuses the second
+    GEMMA4_31B: 2 * 32 * (16 * 4 + 4 * 4) * 4,  # sliding: 16 heads x 4 dims; full: 4 x 4
+    GEMMA4_MOE: 2 * 2 * 2 * 32 * 4 * 4,
+    GEMMA4_UNIFIED: 2 * 32 * (3 * 2 * 16 + 32) * 4,  # 3 sliding layers of 2 x 16, a full layer of 1 x 32
+    MUSE: 4 * 2 * 2 * 32 * 16 * 4,
+    MINICPMV4_7: 2 * 32 * 32 * 4,
+    LFM3_VL: 3 * 2 * 2 * 32 * 8 * 4,
 }
 LA_ROW_BYTES = {
-    "qwen3_5": 3 * (96 * 4 + 2 * 16 * 16) * 4,
-    "qwen4": 6 * (80 * 4 + 6 * 8 * 8) * 4,
-    "qwen4_exp": 6 * (80 * 4 + 6 * 8 * 8) * 4 + 512 * 10 * 4,
-    "minicpmv4_6": (256 * 2 + 8 * 16 * 16) * 4,
-    "minicpmv4_7": 3 * (64 * 4 + 4 * 8 * 8) * 4,
-    "lfm3_vl": 4 * 16 * 7 * 4,
+    QWEN3_5: 3 * (96 * 4 + 2 * 16 * 16) * 4,
+    QWEN4: 6 * (80 * 4 + 6 * 8 * 8) * 4,
+    QWEN4_EXP: 6 * (80 * 4 + 6 * 8 * 8) * 4 + 512 * 10 * 4,
+    MINICPMV4_7: 3 * (64 * 4 + 4 * 8 * 8) * 4,
+    LFM3_VL: 4 * 16 * 7 * 4,
 }
-for alias, source in (("qwen3_5_moe", "qwen3_5"), ("qwen4_exp", "qwen4"), ("qwen4_moe", "qwen4"), ("minicpm_ocr", "minicpmv4_7"), ("lfm3_omni", "lfm3_vl")):
-    KV_BLOCK_BYTES[alias] = KV_BLOCK_BYTES[source]
-LA_ROW_BYTES["qwen3_5_moe"] = LA_ROW_BYTES["qwen3_5"]
-LA_ROW_BYTES["qwen4_moe"] = LA_ROW_BYTES["qwen4_exp"]
-LA_ROW_BYTES["minicpm_ocr"] = LA_ROW_BYTES["minicpmv4_7"]
-LA_ROW_BYTES["lfm3_omni"] = LA_ROW_BYTES["lfm3_vl"]
-
-#: Inputs beyond the core paged inputs: what the embedder must fill.
+#: Inputs beyond ``inputs_embeds`` and the paging inputs: what the embedder fills (``position_ids`` always).
 EXTRA_INPUTS = {m: set() for m in MODELS}
 EXTRA_INPUTS.update(
     {
-        "qwen3_vl": {"deepstack_visual_embeds", "visual_pos_masks"},
-        "gemma4": {"per_layer_inputs"},
-        "qwen4_exp": {"ngram_embeddings"},
-        "qwen4_moe": {"ngram_embeddings"},
+        QWEN3_VL: {"deepstack_visual_embeds", "visual_pos_masks"},
+        QWEN4_EXP: {"ngram_embeddings"},
+        GEMMA4: {"per_layer_inputs"},
+        GEMMA4_31B: {"per_layer_inputs", "token_type_ids"},
+        GEMMA4_MOE: {"per_layer_inputs", "token_type_ids"},
+        GEMMA4_UNIFIED: {"token_type_ids"},
     }
 )
-#: Whether the hybrid export's paged kernels read the linear-attention row at ``past_len=0`` (observed: MiniCPM-V 4.6's
-#: start from zero by themselves, the others carry a stale row into the new sequence unless it is zeroed).
-READS_STALE_ROW = {m: True for m in HYBRID}
-READS_STALE_ROW["minicpmv4_6"] = False
-#: M-RoPE models take [3, T] positions.
-POSITION_RANK = {m: 1 for m in MODELS}
-POSITION_RANK.update({m: 2 for m in ("qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe", "minicpmv4_7", "minicpm_ocr")})
+#: ``position_ids`` after the transformation: [T], or [rows, T] for M-RoPE.
+POSITION_SHAPE = {m: [-1] for m in MODELS}
+POSITION_SHAPE.update({QWEN3_VL: [3, -1], MINICPMV4_7: [3, -1]})
+POSITION_SHAPE.update({m: [4, -1] for m in (QWEN3_5, QWEN4, QWEN4_EXP)})
+
+# Exports of one architecture whose language models are alike.
+for alias, source in ((QWEN3_5_MOE, QWEN3_5), (QWEN4_MOE, QWEN4_EXP), (LFM3_OMNI, LFM3_VL)):
+    for table in (PAGED_OPS, CACHES, KV_BLOCK_BYTES, LA_ROW_BYTES, EXTRA_INPUTS, POSITION_SHAPE):
+        if source in table:
+            table[alias] = table[source]
 
 LONG_TEXT = (
     "Describe, step by step and in plain words, how a paged attention cache stores the keys and values of a long "
@@ -175,8 +182,12 @@ def _read(model: str) -> ov.Model:
     return _core().read_model(ir_path(_ov_dir(model), "language"))
 
 
+def _architecture(model: str) -> Architecture:
+    return Architecture[TINY_MODELS[model].architecture]
+
+
 def _paged(model: str) -> ov.Model:
-    return prepare_model_for_paged_attention(_read(model))
+    return prepare_model_for_paged_attention(_read(model), _architecture(model).description.lm_head)
 
 
 @lru_cache(maxsize=None)
@@ -192,7 +203,7 @@ def _lm(model: str, kv: str = "f32", max_model_len: int | None = None, memory: D
     """A freshly compiled paged language model (each owns its cache)."""
     properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": kv}
     return PagedLanguageModel(
-        _read(model), _core(), "CPU", properties, max_model_len=max_model_len or _max_len(model), fit_to_memory=fit, memory=lambda: memory
+        _read(model), _core(), _architecture(model), "CPU", properties, max_model_len=max_model_len or _max_len(model), fit_to_memory=fit, memory=lambda: memory
     )
 
 
@@ -235,8 +246,11 @@ def _run(lm: PagedLanguageModel, model: str, prefill: int = PREFILL, chunk: int 
     prompt = _embedded(model, mode)
     prefill = min(prefill, len(prompt)) if prefill else len(prompt)
     chunk = chunk or prefill
-    for begin in range(0, prefill, chunk):
-        last = lm.forward(prompt.step(begin, min(prefill, begin + chunk)), past_len=begin)[-1]
+    begin = 0
+    while begin < prefill:
+        end = min(prefill, prompt.chunk_end(begin, chunk))  # whole bidirectional spans, as the pipeline cuts them
+        last = lm.forward(prompt.step(begin, end), past_len=begin)[-1]
+        begin = end
     rows = [last]
     past = prefill
     for token in _decode_ids(model)[:decode]:
@@ -261,10 +275,10 @@ def model(request) -> str:
 
 # ------------------------------------------------------------------------------------------ transformation
 def test_every_fixture_has_expectations():
-    for table in (PAGED_OPS, CACHES, KV_BLOCK_BYTES, EXTRA_INPUTS, POSITION_RANK):
+    for table in (PAGED_OPS, CACHES, KV_BLOCK_BYTES, EXTRA_INPUTS, POSITION_SHAPE):
         assert set(table) == set(MODELS)
     assert set(LA_ROW_BYTES) == set(HYBRID)
-
+    assert {m for m in MODELS if _architecture(m).description.states.required & {"conv", "ssm"}} == set(HYBRID)
 
 def test_the_export_is_stateful(model):
     """The optimum-intel IR holds its caches in ReadValue / Assign pairs; that is what the transformation removes."""
@@ -324,10 +338,21 @@ def test_cache_inputs_are_dynamic_until_compiled(model):
             assert port.get_partial_shape()[0].is_dynamic
 
 
+def test_the_description_names_the_lm_head(model):
+    """The LM head is found by the path its description gives from ``logits``; the other paths do not match."""
+    ir = _read(model)
+    head = _architecture(model).description.lm_head
+    assert head.find(ir.output("logits")).get_type_name() == "MatMul"
+    for other in LMHead:
+        if other is not head:
+            with pytest.raises(UnsupportedModelError, match="LM head"):
+                other.find(ir.output("logits"))
+
+
 def test_sampled_token_gather_feeds_the_lm_head(model):
     ir = _read(model)
-    assert _find_lm_head(ir)[0] is not None, f"{model}: no LM-head MatMul found"
-    prepare_model_for_paged_attention(ir)
+    head = _architecture(model).description.lm_head
+    prepare_model_for_paged_attention(ir, head)
     (param,) = [p for p in ir.get_parameters() if "sampled_tokens_indices" in p.output(0).get_names()]
     assert param.get_element_type() == ov.Type.i64
     (gather,) = [t.get_node() for t in param.output(0).get_target_inputs()]
@@ -335,13 +360,16 @@ def test_sampled_token_gather_feeds_the_lm_head(model):
     assert int(gather.input_value(2).get_node().get_vector()[0]) == 0  # all tokens sit on the batch axis after PA
     consumers = [t.get_node() for t in gather.output(0).get_target_inputs()]
     assert consumers and all(c.get_type_name() == "MatMul" for c in consumers)
-    assert _find_lm_head(ir)[0] is consumers[0]
+    assert head.find(ir.output("logits")) is consumers[0]
 
 
 def test_extra_inputs_are_what_the_embedder_fills(model):
     lm = _lm(model)
-    assert lm.extra_input_names == EXTRA_INPUTS[model]
-    assert lm.position_rank == POSITION_RANK[model]
+    assert lm.inputs == EXTRA_INPUTS[model]
+    assert lm.step_inputs == {"position_ids", *EXTRA_INPUTS[model]}
+    shape = lm._ports["position_ids"].get_partial_shape()
+    assert [d.get_length() if d.is_static else -1 for d in shape] == POSITION_SHAPE[model]
+    assert POSITION_SHAPE[model] == ([-1] if lm.architecture.description.position_rows == 0 else [lm.architecture.description.position_rows, -1])
     assert bool(lm._la_groups) == (model in HYBRID)
     if model in HYBRID:
         assert [g.prefix for g in lm._la_groups] == ["la."]
@@ -351,9 +379,9 @@ def test_aliased_position_ports_are_bound_once(model):
     """LFM3's positions port carries ``position_ids`` and ``query_positions``; neither is an extra input."""
     lm = _lm(model)
     names = lm._ports["position_ids"].get_names()
-    if model.startswith("lfm3"):
+    if model in (LFM3_VL, LFM3_OMNI):
         assert "query_positions" in names
-    assert not (names & lm.extra_input_names)
+    assert not (names & lm.inputs)
 
 
 # ------------------------------------------------------------------------------------------ layout
@@ -427,7 +455,7 @@ def test_auto_reserves_what_fits(model):
 def test_the_default_probe_measures_free_host_memory(model):
     """Without a test probe, a reservation larger than the machine fails the load with an estimate."""
     with pytest.raises(CacheMemoryError, match="estimated maximum model length"):
-        PagedLanguageModel(_read(model), _core(), "CPU", F32, max_model_len=2**40)
+        PagedLanguageModel(_read(model), _core(), _architecture(model), "CPU", F32, max_model_len=2**40)
 
 
 def test_requests_never_allocate(model):
@@ -502,8 +530,8 @@ def test_a_reused_cache_starts_each_sequence_clean(model):
 
 
 def test_a_stale_linear_attention_row(model):
-    """Without the zeroing above, a row left over from another sequence leaks into the next where the kernels read
-    it (``READS_STALE_ROW``)."""
+    """Without the zeroing above, a row left over from another sequence leaks into the next: every hybrid export's
+    paged kernels read it at ``past_len=0``."""
     if model not in HYBRID:
         pytest.skip("no linear-attention state")
     lm = _lm(model)
@@ -514,7 +542,7 @@ def test_a_stale_linear_attention_row(model):
         stale = _run(lm, model)
     finally:
         lm.cache.zero_tables = zero_tables
-    assert (not np.allclose(stale, _reference(model), rtol=1e-4, atol=1e-4)) == READS_STALE_ROW[model]
+    assert not np.allclose(stale, _reference(model), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.parametrize("sampled", [1, 4, PREFILL])
@@ -581,7 +609,7 @@ def test_forward_needs_a_token(model):
     prompt = _embedded(model)
     step = prompt.step(0, 1)
     with pytest.raises(ValueError, match="at least one token"):
-        lm.forward(PagedStep(step.inputs_embeds[:0], step.position_ids[..., :0], {}), past_len=0)
+        lm.forward(PagedStep(step.inputs_embeds[:0], {n: v[..., :0] for n, v in step.inputs.items()}), past_len=0)
 
 
 def test_forward_names_missing_extra_inputs(model):
@@ -589,8 +617,30 @@ def test_forward_names_missing_extra_inputs(model):
         pytest.skip("no model-specific inputs")
     lm = _lm(model)
     step = _embedded(model).step(0, 4)
+    assert set(step.inputs) == lm.step_inputs
     with pytest.raises(ValueError, match=re.escape(sorted(EXTRA_INPUTS[model])[0])):
-        lm.forward(PagedStep(step.inputs_embeds, step.position_ids, {}), past_len=0)
+        lm.forward(PagedStep(step.inputs_embeds, {"position_ids": step.inputs["position_ids"]}), past_len=0)
+
+
+def test_forward_refuses_inputs_the_model_does_not_take(model):
+    lm = _lm(model)
+    step = _embedded(model).step(0, 4)
+    with pytest.raises(ValueError, match="the step gives"):
+        lm.forward(PagedStep(step.inputs_embeds, {**step.inputs, "not_an_input": np.zeros(4)}), past_len=0)
+
+
+def test_a_language_model_is_refused_under_another_description(model):
+    """Inputs and cache states are checked before the transformation: only Qwen3-VL takes deepstack embeddings."""
+    if model == QWEN3_VL:
+        pytest.skip("its own description")
+    with pytest.raises(UnsupportedModelError, match="Qwen3VLForConditionalGeneration"):
+        PagedLanguageModel(_read(model), _core(), Architecture.Qwen3VLForConditionalGeneration, "CPU", F32, memory=lambda: PLENTY)
+
+
+def test_position_rows_are_checked_after_compiling():
+    """Qwen3.5 and MiniCPM-V 4.7 take the same inputs and states; their M-RoPE rows (4 and 3) tell them apart."""
+    with pytest.raises(UnsupportedModelError, match=r"position_ids .*\[3, -1\]"):
+        PagedLanguageModel(_read(QWEN3_5), _core(), Architecture.MiniCPMV4_7ForConditionalGeneration, "CPU", F32, memory=lambda: PLENTY)
 
 
 def test_release_drops_the_caches(model):

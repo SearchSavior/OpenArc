@@ -8,12 +8,13 @@ import sys
 import numpy as np
 import pytest
 
-from src.engine.openvino.vlm.embedder import EmbeddedPrompt, PromptEmbedder
-from src.engine.openvino.vlm.encoders import ENCODERS, EncoderOutput
+from src.engine.openvino.vlm.architecture import Architecture, LMInput, UnsupportedModelError
+from src.engine.openvino.vlm.embedder import SOURCES, PromptEmbedder
+from src.engine.openvino.vlm.encoders import ENCODERS, Encoder, EncoderOutput
 from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.postprocess.parser import PARSERS
+from src.engine.openvino.vlm.postprocess.parser import OutputParser
+from src.engine.openvino.vlm.preprocess.base import Preprocessor
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
-from src.engine.openvino.vlm.preprocess.registry import is_supported, preprocessor_class, supported_model_types
 from src.engine.openvino.vlm.sampler import GenerationConfig, Sampler
 
 
@@ -121,28 +122,6 @@ def test_decode_positions_continue_each_row_with_its_offset():
     np.testing.assert_array_equal(PreparedPrompt([1, 2], position_ids=np.zeros((3, 2))).decode_positions(2, 1), [[2], [2], [2]])
 
 
-def test_embedded_prompt_step_slices_every_token_aligned_input():
-    T, H = 6, 4
-    prepared = PreparedPrompt(np.arange(T), position_ids=np.arange(3 * T).reshape(3, T))
-    prompt = EmbeddedPrompt(
-        prepared,
-        np.arange(T * H, dtype=np.float32).reshape(T, H),
-        token_inputs={"token_type_ids": np.arange(T)[:, None]},
-        visual_mask=np.array([False, True, True, False, True, False]),
-        deepstack=np.arange(2 * 3 * H, dtype=np.float32).reshape(2, 3, H),
-    )
-    step = prompt.step(2, 5)
-    np.testing.assert_array_equal(step.inputs_embeds, prompt.inputs_embeds[2:5])
-    np.testing.assert_array_equal(step.position_ids, prepared.position_ids[:, 2:5])
-    np.testing.assert_array_equal(step.extra_inputs["token_type_ids"][:, 0], [2, 3, 4])
-    np.testing.assert_array_equal(step.extra_inputs["visual_pos_masks"], [[True, False, True]])
-    # Vision tokens 2 and 4 of the prompt are the 2nd and 3rd deepstack rows.
-    np.testing.assert_array_equal(step.extra_inputs["deepstack_visual_embeds"], prompt.deepstack[:, 1:3])
-    empty = prompt.step(5, 6)
-    assert empty.extra_inputs["deepstack_visual_embeds"].shape == (2, 1, H)
-    assert not empty.extra_inputs["deepstack_visual_embeds"].any()
-
-
 # ------------------------------------------------------------------------------------------------ embedder
 H = 3
 
@@ -153,27 +132,34 @@ class _TextEmbeddings:
         return np.repeat(ids[:, None].astype(np.float32), H, axis=1)[None]
 
 
-class _Encoder:
-    """Rows -(job index + 1), deepstack rows +(job index + 1) on 2 layers."""
+class _Encoder(Encoder):
+    """Rows -(value), deepstack rows +(value) on 2 layers, for a job whose ``inputs["value"]`` is ``value``; ``extra``
+    rows of padding after them (like Gemma 4 Unified's encoder)."""
 
-    def __init__(self, deepstack=True):
-        self.deepstack = deepstack
+    def __init__(self, deepstack=True, extra=0):
+        self.deepstack_layers = 2 if deepstack else 0
+        self.extra = extra
 
-    def __call__(self, job):
-        rows = len(job.targets)
+    def run(self, job):
+        rows = len(job.targets) + self.extra
         value = float(job.inputs["value"])
-        return EncoderOutput(np.full((rows, H), -value, np.float32), np.full((2, rows, H), value, np.float32) if self.deepstack else None)
+        features = np.full((rows, H), -value, np.float32)
+        features[len(job.targets) :] = 99
+        return EncoderOutput(features, np.full((2, rows, H), value, np.float32) if self.deepstack_layers else None)
 
 
-def _embedder(lm_inputs, deepstack=True):
+def _embedder(lm_inputs, deepstack=True, extra=0):
+    """A ``PromptEmbedder`` with host stubs for its IRs, and the sources of ``lm_inputs``."""
     embedder = object.__new__(PromptEmbedder)
     embedder.text_embeddings = _TextEmbeddings()
     embedder.hidden_size = H
-    embedder.encoders = {"vision": _Encoder(deepstack)}
-    embedder.per_layer = embedder.ngram = None
-    embedder.lm_inputs = set(lm_inputs)
-    embedder.deepstack_layers = 2
+    embedder.encoder = _Encoder(deepstack, extra)
+    embedder.inputs = frozenset(LMInput(i) for i in lm_inputs)
+    embedder.sources = [cls(embedder) for cls in dict.fromkeys(SOURCES[i] for i in sorted(embedder.inputs))]
     return embedder
+
+
+QWEN3_VL_INPUTS = {"deepstack_visual_embeds", "visual_pos_masks"}
 
 
 def test_embedder_writes_job_rows_and_orders_deepstack_by_position():
@@ -182,41 +168,92 @@ def test_embedder_writes_job_rows_and_orders_deepstack_by_position():
         jobs=[VisionJob({"value": 2}, [4, 5]), VisionJob({"value": 1}, [1, 2])],
         embedding_ids=[10, 0, 0, 13, 0, 0],
     )
-    prompt = _embedder({"deepstack_visual_embeds", "visual_pos_masks", "token_type_ids"}).embed(prepared)
+    prompt = _embedder(QWEN3_VL_INPUTS).embed(prepared)
     np.testing.assert_array_equal(prompt.inputs_embeds[:, 0], [10, -1, -1, 13, -2, -2])
-    assert prompt.visual_mask.tolist() == [False, True, True, False, True, True]
-    np.testing.assert_array_equal(prompt.deepstack[0, :, 0], [1, 1, 2, 2])
-    assert prompt.token_inputs["token_type_ids"].shape == (6, 1)
+    (state,) = prompt.sources.values()
+    assert state.mask.tolist() == [False, True, True, False, True, True]
+    np.testing.assert_array_equal(state.rows[0, :, 0], [1, 1, 2, 2])
 
 
-def test_embedder_rejects_row_count_mismatch_and_unknown_encoders():
-    embedder = _embedder(set())
-    embedder.encoders["vision"] = lambda job: EncoderOutput(np.zeros((1, H), np.float32))
-    with pytest.raises(VisionInputError, match="1 rows for 2"):
-        embedder.embed(PreparedPrompt([1, 2, 3], jobs=[VisionJob({}, [0, 1])]))
-    with pytest.raises(VisionInputError, match="no 'resampler'"):
-        embedder.embed(PreparedPrompt([1, 2, 3], jobs=[VisionJob({}, [0], encoder="resampler")]))
+def test_step_slices_every_source():
+    T = 6
+    prepared = PreparedPrompt(
+        np.arange(T),
+        position_ids=np.arange(3 * T).reshape(3, T),
+        jobs=[VisionJob({"value": 1}, [1, 2]), VisionJob({"value": 2}, [4])],
+    )
+    prompt = _embedder(QWEN3_VL_INPUTS).embed(prepared)
+    step = prompt.step(2, 5)
+    assert set(step.inputs) == {"position_ids", *QWEN3_VL_INPUTS}
+    np.testing.assert_array_equal(step.inputs_embeds, prompt.inputs_embeds[2:5])
+    np.testing.assert_array_equal(step.inputs["position_ids"], prepared.position_ids[:, 2:5])
+    np.testing.assert_array_equal(step.inputs["visual_pos_masks"], [[True, False, True]])
+    # Vision tokens 2 and 4 of the prompt are the 2nd and 3rd deepstack rows.
+    np.testing.assert_array_equal(step.inputs["deepstack_visual_embeds"][0, :, 0], [1, 2])
+    empty = prompt.step(5, 6)
+    assert empty.inputs["deepstack_visual_embeds"].shape == (2, 1, H)
+    assert not empty.inputs["deepstack_visual_embeds"].any() and not empty.inputs["visual_pos_masks"].any()
 
 
-def test_embedder_needs_deepstack_rows_when_the_language_model_takes_them():
-    embedder = _embedder({"deepstack_visual_embeds", "visual_pos_masks"}, deepstack=False)
-    with pytest.raises(VisionInputError, match="deepstack"):
-        embedder.embed(PreparedPrompt([1, 2], jobs=[VisionJob({"value": 1}, [0])]))
-    text_only = embedder.embed(PreparedPrompt([1, 2]))
-    assert text_only.deepstack.shape == (2, 0, H) and not text_only.visual_mask.any()
+def test_job_rows_drop_the_encoders_padding():
+    """A job's ``rows`` keep the encoder rows that go to its targets; padding rows never reach the prompt."""
+    embedder = _embedder(set(), extra=3)
+    with pytest.raises(VisionInputError, match="5 rows for 2"):
+        embedder.embed(PreparedPrompt([1, 2, 3], jobs=[VisionJob({"value": 1}, [0, 1])]))
+    prompt = embedder.embed(PreparedPrompt([1, 2, 3], jobs=[VisionJob({"value": 1}, [0, 1], rows=[0, 1])]))
+    np.testing.assert_array_equal(prompt.inputs_embeds[:, 0], [-1, -1, 3])
+    with pytest.raises(VisionInputError, match="keeps row 7 of 5"):
+        embedder.embed(PreparedPrompt([1, 2, 3], jobs=[VisionJob({"value": 1}, [0, 1], rows=[0, 7])]))
+    with pytest.raises(VisionInputError, match="keeps 1 rows for 2 targets"):
+        VisionJob({}, [0, 1], rows=[0])
 
 
-def test_decode_step_gives_zeroed_token_inputs_and_continued_positions():
-    embedder = _embedder({"deepstack_visual_embeds", "visual_pos_masks", "token_type_ids"})
+def test_deepstack_needs_an_encoder_that_emits_it():
+    with pytest.raises(ValueError, match="deepstack"):
+        _embedder(QWEN3_VL_INPUTS, deepstack=False)
+    text_only = _embedder(QWEN3_VL_INPUTS).embed(PreparedPrompt([1, 2]))
+    (state,) = text_only.sources.values()
+    assert state.rows.shape == (2, 0, H) and not state.mask.any()
+
+
+def test_token_types_are_one_for_every_media_token():
+    """The paged kernel attends bidirectionally within runs of exactly 1: video (2) goes in as 1 too."""
+    types = np.array([0, 1, 1, 0, 2, 2, 2, 0])[:, None]
+    prompt = _embedder({"token_type_ids"}).embed(PreparedPrompt(np.arange(8), token_inputs={"token_type_ids": types}))
+    np.testing.assert_array_equal(prompt.step(0, 8).inputs["token_type_ids"][:, 0], [0, 1, 1, 0, 1, 1, 1, 0])
+    assert prompt.spans() == [(1, 3), (4, 7)]
+    with pytest.raises(VisionInputError, match="token_type_ids"):
+        _embedder({"token_type_ids"}).embed(PreparedPrompt([1, 2]))
+
+
+@pytest.mark.parametrize(
+    "start,size,end",
+    [
+        (0, 2, 1),  # a cut inside a run ends the step before it when the step holds something before it
+        (0, 1, 1),
+        (1, 1, 3),  # a step that starts on a run holds it whole, whatever the size
+        (3, 2, 4),
+        (4, 1, 7),
+        (0, 4, 4),  # a cut on a run edge stays
+        (3, 100, 8),
+    ],
+)
+def test_chunk_end_keeps_runs_whole(start, size, end):
+    types = np.array([0, 1, 1, 0, 2, 2, 2, 0])[:, None]
+    prompt = _embedder({"token_type_ids"}).embed(PreparedPrompt(np.arange(8), token_inputs={"token_type_ids": types}))
+    assert prompt.chunk_end(start, size) == end
+
+
+def test_decode_step_gives_text_inputs_and_continued_positions():
+    embedder = _embedder({*QWEN3_VL_INPUTS, "token_type_ids"})
     prepared = PreparedPrompt([1, 2, 3], position_ids=np.zeros((3, 3)), position_offsets=7, token_inputs={"token_type_ids": np.ones((3, 1), np.int64)})
     prompt = embedder.embed(prepared)
-    np.testing.assert_array_equal(prompt.token_inputs["token_type_ids"][:, 0], [1, 1, 1])
     step = embedder.decode_step(prompt, [42], past_len=3)
     np.testing.assert_array_equal(step.inputs_embeds, [[42, 42, 42]])
-    np.testing.assert_array_equal(step.position_ids, [[10], [10], [10]])
-    assert step.extra_inputs["token_type_ids"].tolist() == [[0]]
-    assert step.extra_inputs["visual_pos_masks"].tolist() == [[False]]
-    assert step.extra_inputs["deepstack_visual_embeds"].shape == (2, 1, H)
+    np.testing.assert_array_equal(step.inputs["position_ids"], [[10], [10], [10]])
+    assert step.inputs["token_type_ids"].tolist() == [[0]]
+    assert step.inputs["visual_pos_masks"].tolist() == [[False]]
+    assert step.inputs["deepstack_visual_embeds"].shape == (2, 1, H)
 
 
 def test_ir_inputs_are_fitted_to_the_port_rank(tmp_path):
@@ -235,24 +272,19 @@ def test_ir_inputs_are_fitted_to_the_port_rank(tmp_path):
         ir()
 
 
-# ------------------------------------------------------------------------------------------------ registries
-EXPECTED_TYPES = {
-    "qwen3_vl", "qwen3_5", "qwen3_5_moe", "qwen4", "qwen4_exp", "qwen4_moe", "gemma4", "gemma4_unified",
-    "muse_glimmer", "lfm3_vl", "lfm3_omni", "minicpmv", "minicpmo", "minicpmv4_6", "minicpm_ocr", "minicpmv4_7",
-}
-
-
-def test_registries_cover_every_family():
-    assert set(supported_model_types()) == EXPECTED_TYPES
-    assert set(PARSERS) == EXPECTED_TYPES
-    for model_type in EXPECTED_TYPES:
-        cls = preprocessor_class(model_type)
-        assert model_type in cls.model_types
-        assert cls.encoders and set(cls.encoders) <= set(ENCODERS)
-        assert is_supported({"model_type": model_type})
-    assert not is_supported({"model_type": "llava"})
-    with pytest.raises(ValueError, match="not supported"):
-        preprocessor_class("llava")
+# ------------------------------------------------------------------------------------------------ architectures
+def test_every_architecture_is_fully_described():
+    """Each description names classes the runtime has: a preprocessor of its own, an encoder for its vision
+    dataflow, an output parser, a source for every language-model input it may take."""
+    for architecture in Architecture:
+        description = architecture.description
+        assert issubclass(description.preprocessor, Preprocessor), architecture.name
+        assert issubclass(description.parser, OutputParser), architecture.name
+        assert description.vision in ENCODERS, architecture.name
+        assert set(description.lm_inputs.required | description.lm_inputs.optional) <= set(SOURCES), architecture.name
+        assert Architecture.named(architecture.name) is architecture
+    with pytest.raises(UnsupportedModelError, match="LlavaForConditionalGeneration is not a supported architecture"):
+        Architecture.named("LlavaForConditionalGeneration")
 
 
 # ------------------------------------------------------------------------------------------------ streaming

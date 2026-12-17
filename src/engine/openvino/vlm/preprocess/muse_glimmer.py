@@ -21,7 +21,7 @@ import numpy as np
 from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import LANCZOS, PixelConfig, Video, resize
-from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, PreparedPrompt, VisionJob
+from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
 
 
 def smart_resize(height: int, width: int, patch_size: int, max_tokens: int) -> Tuple[int, int]:
@@ -41,9 +41,6 @@ def smart_resize(height: int, width: int, patch_size: int, max_tokens: int) -> T
 
 
 class MuseGlimmerPreprocessor(Preprocessor):
-    model_types = ("muse_glimmer",)
-    encoders = (ENCODER_VISION,)
-
     def setup(self) -> None:
         self.image = PixelConfig.from_dict(self.image_config, resample=LANCZOS)
         self.video = PixelConfig.from_dict(self.video_config or self.image_config, resample=LANCZOS)

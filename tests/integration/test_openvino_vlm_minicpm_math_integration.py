@@ -1,4 +1,4 @@
-"""MiniCPM preprocessing math (positions, windows, sin-cos, 4.7 canvas M-RoPE), checked against Hugging Face transformers' own code."""
+"""MiniCPM-V 4.7 preprocessing math (positions, windows, canvas M-RoPE), checked against Hugging Face transformers' own code."""
 
 from types import SimpleNamespace
 
@@ -14,8 +14,6 @@ from src.engine.openvino.vlm.preprocess.minicpm import (  # noqa: E402
     canvas_positions,
     grouping_index,
     nearest_position_ids,
-    sincos_1d,
-    sincos_2d,
     window_index,
 )
 
@@ -32,7 +30,7 @@ def test_nearest_position_ids_match_hf(size, side):
 @pytest.mark.parametrize("kernel", [2, 4])
 @pytest.mark.parametrize("size", SIZES)
 def test_window_index_matches_hf(size, kernel):
-    """MiniCPM-V 4.6 window attention: HF calls get_vision_window_index with merge 1 / patch 1 per crop."""
+    """MiniCPM-V 4.7 window attention: HF calls get_vision_window_index with merge 1 / patch 1 per crop."""
     ref, _ = vision_utils.get_vision_window_index(torch.tensor([[1, *size]]), spatial_merge_size=1, window_size=kernel, patch_size=1)
     np.testing.assert_array_equal(window_index(*size, kernel), ref.numpy())
 
@@ -44,23 +42,6 @@ def test_grouping_index_blocks():
     assert idx[4:8].tolist() == [2, 3, 8, 9]
     with pytest.raises(VisionInputError):
         grouping_index(5, 6, 2)
-
-
-def _ref_sincos_1d(embed_dim, pos):
-    """The MiniCPM resampler's get_1d_sincos_pos_embed_from_grid (remote code), verbatim in numpy."""
-    omega = np.arange(embed_dim // 2, dtype=np.float32)
-    omega /= embed_dim / 2.0
-    omega = 1.0 / 10000**omega
-    out = np.einsum("hw,d->hwd", pos, omega)
-    return np.concatenate([np.sin(out), np.cos(out)], axis=-1)
-
-
-def test_sincos_matches_resampler_reference():
-    h, w, dim = 5, 7, 32
-    grid_w, grid_h = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    ref = np.concatenate([_ref_sincos_1d(dim // 2, grid_w), _ref_sincos_1d(dim // 2, grid_h)], axis=-1)
-    np.testing.assert_allclose(sincos_2d(dim, h, w), ref, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(sincos_1d(dim, np.arange(4.0)), _ref_sincos_1d(dim, np.arange(4.0)[None])[0], rtol=1e-6)
 
 
 # --------------------------------------------------------------------------------------- 4.7 canvas M-RoPE

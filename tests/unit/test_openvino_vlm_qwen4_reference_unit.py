@@ -24,11 +24,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from vlm_hub import RELEASED, released_preprocessor, snapshot  # noqa: E402
+from vlm_hub import RELEASED, output_format, released_preprocessor, snapshot  # noqa: E402
 
-from src.engine.openvino.vlm.postprocess.parser import OutputFormat  # noqa: E402
 
-MODEL = "qwen4_moe"
+MODEL = "Qwen4MoeForConditionalGeneration"
 TOOLS = [
     {
         "type": "function",
@@ -168,7 +167,7 @@ def _generated(turn: Dict[str, Any]):
     full = encoder.render_tokens(USER + [turn], TOOLS)
     assert full[: len(prompt)] == prompt, "the generation prompt is not a prefix of the rendered turn"
     pre = released_preprocessor(MODEL)
-    stops = OutputFormat(pre.tokenizer, pre.vocab, pre.config["model_type"]).stop_token_ids
+    stops = output_format(pre).stop_token_ids
     generated = full[len(prompt) :]
     cut = next(i for i, t in enumerate(generated) if t in stops)
     return prompt, generated[:cut]
@@ -183,7 +182,7 @@ def test_parsed_message_matches_the_reference_parser(case):
     expected = reference().parse_assistant_response_ids([think_open] + generated, Segments(pre.tokenizer))
 
     for step in (1, len(generated)):
-        parser = OutputFormat(pre.tokenizer, pre.vocab, pre.config["model_type"]).parser(TOOLS, prompt)
+        parser = output_format(pre).parser(TOOLS, prompt)
         for start in range(0, len(generated), step):
             parser.feed(generated[start : start + step])
         parser.finish(stopped=True)

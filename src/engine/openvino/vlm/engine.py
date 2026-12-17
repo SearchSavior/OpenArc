@@ -136,9 +136,10 @@ class OV_VLM:
             prefill_chunk=prefill_chunk,
             max_model_len=loader.max_model_len,
         )
-        self.output_format = OutputFormat(self.pipeline.tokenizer, self.pipeline.preprocessor.vocab, self.pipeline.model_type)
+        description = self.pipeline.architecture.description
+        self.output_format = OutputFormat(self.pipeline.tokenizer, description.vocab, description.parser)
         self.load_time_s = time.perf_counter() - start
-        logger.info(f"[{loader.model_name}] loaded ({self.pipeline.model_type}, max_model_len={self.pipeline.max_model_len})")
+        logger.info(f"[{loader.model_name}] loaded ({self.pipeline.architecture.name}, max_model_len={self.pipeline.max_model_len})")
 
     async def unload_model(self, registry, model_name: str) -> bool:
         removed = await registry.register_unload(model_name)

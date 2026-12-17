@@ -20,7 +20,7 @@ import numpy as np
 from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
 from src.engine.openvino.vlm.preprocess.media import Video
-from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION, PreparedPrompt, VisionJob
+from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
 from src.engine.openvino.vlm.preprocess.qwen import QwenVisionProcessor, grids_of, merge_order
 from src.engine.openvino.vlm.text.chat_template import MARK_START
 
@@ -42,8 +42,6 @@ def group_timestamps(indices: List[int], fps: float, temporal: int) -> List[floa
 
 
 class LFM3VLPreprocessor(Preprocessor):
-    model_types = ("lfm3_vl",)
-    encoders = (ENCODER_VISION,)
     def setup(self) -> None:
         self.vision = QwenVisionProcessor(self.image_config, self.video_config)
         self.encoder_merge = int(self.config.get("downsample_factor", self.vision.merge))
@@ -113,8 +111,6 @@ class LFM3VLPreprocessor(Preprocessor):
 class LFM3OmniPreprocessor(LFM3VLPreprocessor):
     """Text, image and video half of LFM3-Omni (no audio). Text decoding masks the speech-mode and media tokens, as
     ``generate(generation_mode="text")`` does upstream."""
-
-    model_types = ("lfm3_omni",)
 
     def setup(self) -> None:
         super().setup()

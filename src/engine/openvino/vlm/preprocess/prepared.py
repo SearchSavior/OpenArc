@@ -17,29 +17,23 @@ import numpy as np
 from src.engine.openvino.vlm.errors import VisionInputError
 
 
-#: ``vision_embeddings`` called once with the job's tensors (inputs named as the IR's).
-ENCODER_VISION = "vision"
-#: Qwen-style: ``vision_embeddings`` on ``pixel_values``, plus the position embedding interpolated from the
-#: ``vision_embeddings_pos`` rows at ``pos_indices`` with ``pos_weights`` and put in ``pos_order``, then
-#: ``vision_embeddings_merger`` with ``attention_mask`` and ``rotary_pos_emb``; may emit deepstack features.
-ENCODER_VISION_POS_MERGER = "vision_pos_merger"
-#: MiniCPM-V classic: ``vision_embeddings`` on a padded crop batch, its rows gathered by ``feature_index`` (-1: zeros)
-#: into the ``resampler`` batch with ``pos_embed`` and ``key_padding_mask`` (``True``: padding).
-ENCODER_VISION_RESAMPLER = "vision_resampler"
-
-
 @dataclass
 class VisionJob:
-    """One vision-encoder run. ``inputs`` are the encoder's tensors (named as ``encoder`` documents them); ``targets``
-    the prompt positions its output rows replace, one per row, in row order."""
+    """One vision-encoder run. ``inputs`` are the encoder's tensors (named as the architecture's ``Vision`` dataflow
+    takes them, ``encoders``); ``targets`` the prompt positions its output rows replace, in row order. ``rows`` picks
+    the output rows that go to ``targets`` when the encoder also returns rows of padding (all rows by default)."""
 
     inputs: Dict[str, Any]
     targets: np.ndarray
     modality: str = "image"
-    encoder: str = ENCODER_VISION
+    rows: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         self.targets = np.asarray(self.targets, dtype=np.int64).reshape(-1)
+        if self.rows is not None:
+            self.rows = np.asarray(self.rows, dtype=np.int64).reshape(-1)
+            if self.rows.shape != self.targets.shape:
+                raise VisionInputError(f"A vision job keeps {self.rows.shape[0]} rows for {self.targets.shape[0]} targets")
 
 
 @dataclass

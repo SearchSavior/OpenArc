@@ -7,9 +7,6 @@ remote-code checkpoints, their processor code) at the revisions ``tests/tiny_vlm
 * the token ids: exactly the processor's, media expansion included;
 * the pixels and every other processor tensor both sides produce: integers exactly, floats within
   ``PIXEL_ATOL`` (transformers resizes with torchvision, OpenArc with PIL: a few 8-bit levels at the edges).
-
-MiniCPM-V 2.6 / 4.5 and MiniCPM-o (remote code) are held to their own processors, in the transformers release they
-were written for, by ``tests/tiny_vlm``; here only their templates are checked.
 """
 
 from __future__ import annotations
@@ -31,7 +28,6 @@ from vlm_hub import CASES, TINY_MODELS, case_id, media, preprocessor, request  #
 
 PIXEL_ATOL = 4 / 255 + 1e-5  # four 8-bit levels after (x / 255 - 0.5) / 0.5
 PIXEL_MEAN_ATOL = 2e-3
-CLASSIC = {"minicpmv", "minicpmv4_5", "minicpmo"}
 TOOLS = [
     {
         "type": "function",
@@ -56,8 +52,6 @@ def _processor(model: str):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
-            if model in CLASSIC:
-                return transformers.AutoTokenizer.from_pretrained(path, trust_remote_code=True)
             return transformers.AutoProcessor.from_pretrained(path, trust_remote_code=tiny.trust_remote_code)
         except Exception as exc:  # remote code written for an older transformers
             pytest.skip(f"{model}'s remote processor does not load in transformers {transformers.__version__}: {exc!r}"[:300])
@@ -87,10 +81,9 @@ def _conversations(model: str):
     out = {"text": ([{"role": "user", "content": "Describe this."}], {})}
     if "tools" in preprocessor(model).template.variables:
         out["tools"] = (history, {"tools": TOOLS})
-    if model not in CLASSIC:
-        for mode in ("image", "video", "both"):
-            if mode in _modes(model):
-                out[mode] = (media.request(mode)[0], {})
+    for mode in ("image", "video", "both"):
+        if mode in _modes(model):
+            out[mode] = (media.request(mode)[0], {})
     return out
 
 
@@ -115,10 +108,7 @@ def test_chat_template_matches_hf(model, conversation, add_generation_prompt):
 
 
 # ================================================================================================ ids and tensors
-NATIVE_CASES = [c for c in CASES if c[0] not in CLASSIC]
-
-
-@pytest.mark.parametrize("case", NATIVE_CASES, ids=[case_id(*c) for c in NATIVE_CASES])
+@pytest.mark.parametrize("case", CASES, ids=[case_id(*c) for c in CASES])
 def test_ids_and_processor_tensors_match_hf(case):
     model, mode, image_size, frames = case
     processor = _processor(model)
