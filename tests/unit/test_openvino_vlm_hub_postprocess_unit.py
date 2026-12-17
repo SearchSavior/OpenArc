@@ -1,5 +1,8 @@
-"""VLM output parsing from Hub files alone: each checkpoint's own chat template writes an assistant turn (reasoning,
-content, a tool call), and the parser must read the template's token ids back into the OpenAI buckets.
+"""VLM output parsing from Hub files alone: each released checkpoint's own chat template writes an assistant turn
+(reasoning, content, a tool call), and the parser must read the template's token ids back into the OpenAI buckets.
+
+The files are the vendors' released ones (``vlm_hub.RELEASED``), not the tiny test exports: the parsers follow the
+released format, and tiny random weights generate nothing a parser could be checked against.
 
 The generated ids are what the template renders for the assistant message after the generation prompt, cut at the
 model's stop tokens: the exact sequence a model trained on that template emits. The reasoning and content carry
@@ -19,12 +22,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from vlm_hub import TINY_MODELS, hub_dir, preprocessor  # noqa: E402
+from vlm_hub import RELEASED, released_dir  # noqa: E402
+from vlm_hub import released_preprocessor as preprocessor  # noqa: E402
 
 from src.engine.openvino.vlm.postprocess.parser import CONTENT, REASONING, OutputFormat  # noqa: E402
 from src.engine.openvino.vlm.sampler import GenerationConfig  # noqa: E402
 
-MODELS = list(TINY_MODELS)
+MODELS = list(RELEASED)
 TOOLS = [
     {
         "type": "function",
@@ -69,7 +73,7 @@ def _boundaries(model: str) -> Dict[int, str]:
 
 def _stop_ids(model: str) -> set:
     pre = preprocessor(model)
-    stops = set(GenerationConfig.from_model_dir(hub_dir(model)).stop_token_ids) | _format(model).stop_token_ids
+    stops = set(GenerationConfig.from_model_dir(released_dir(model)).stop_token_ids) | _format(model).stop_token_ids
     eos = pre.tokenizer.special_id("eos_token")
     return stops | ({eos} if eos is not None else set())
 

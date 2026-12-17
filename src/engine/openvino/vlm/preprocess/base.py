@@ -89,13 +89,18 @@ class Preprocessor:
         self.vision_config: Dict[str, Any] = self.config.get("vision_config") or {}
         self.tokenizer = tokenizer or Tokenizer.from_model_dir(self.model_dir)
         self.processor_config, self.image_config, self.video_config = processor_configs(self.model_dir)
-        self.template = self.load_template()
         self.vocab: Type[Vocab] = load_vocab(self.tokenizer, self.config)
+        self.template = self.load_template()
         self.setup()
 
     # ------------------------------------------------------------------------------------------ hooks
     def load_template(self) -> ChatTemplate:
-        return ChatTemplate.from_model_dir(self.model_dir, self.tokenizer)
+        return ChatTemplate.from_model_dir(self.model_dir, self.tokenizer, self.boundary_tokens())
+
+    def boundary_tokens(self) -> List[str]:
+        """Spellings of the ``vocab`` members that are added tokens: message text must never produce their ids."""
+        added = self.tokenizer.added_tokens
+        return [m.text for m in self.vocab if m.text in added and not m.text.isspace()]
 
     def setup(self) -> None:
         """Read the architecture's configs; called at the end of ``__init__``."""

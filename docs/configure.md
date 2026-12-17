@@ -120,7 +120,10 @@ transformers at runtime:
 - **Preprocessing (CPU)** reads only the export's JSON files: `tokenizer.json` through the Hugging Face `tokenizers`
   library, the chat template through jinja2, and the image / video processor configs. Each architecture expands its
   media placeholders and computes pixels itself (numpy + PIL). Control tokens written inside message text, such as
-  `<tool_call>` or `<|image_pad|>`, are encoded as plain text. Only the template's own tokens keep their ids.
+  `<tool_call>` or `<|image_pad|>`, are encoded as plain text together with the text around them, as the model saw
+  such text in training (this matches Qwen4's reference encoder id for id). Only the tokens the template writes keep
+  their ids; this holds for the architecture's boundary tokens too, such as `<think>` sent to an Instruct model
+  whose template never writes it.
 - **Inference (device)** runs the vision IRs and a paged-attention language model. The runtime never sees grids, crops or
   placeholder tokens: it runs the encoder jobs it is given and writes their rows into the prompt.
 - **Token ids** are fixed per architecture: each one has an enum of the literal ids OpenArc slices at (media

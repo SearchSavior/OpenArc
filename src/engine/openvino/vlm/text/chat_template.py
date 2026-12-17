@@ -5,9 +5,12 @@ Rendering uses the same sandboxed jinja environment as transformers (``trim_bloc
 ``namespace``), so a template renders to the same string.
 
 User-supplied strings never produce control tokens: before rendering, every control token inside a message, tool
-or template kwarg is wrapped in private-use markers; after rendering, marked tokens are encoded as plain text and
-everything else (the template's own tokens) normally. This is transformers' ``sanitize_control_tokens``, applied
-always, so text that mentions a model's own special tokens can never open a media slot, a turn or a tool call.
+or template kwarg is wrapped in private-use markers. After rendering, the template's own (unmarked) added tokens
+are the boundaries; a stretch of text between two of them that holds a marked token is encoded as one plain run,
+the way the model saw such text in training. (Qwen4's reference encoder, ``encoding_qwen4.py``, tokenizes every
+data segment with special tokens off: ``"lists. <think>"`` is ``' <' 'think' '>'``. Cutting the spelling out on
+its own, as transformers' ``sanitize_control_tokens`` does, gives ``' ' '<th' 'ink' '>'``, a sequence the model
+never saw.) Text that mentions a model's own special tokens can never open a media slot, a turn or a tool call.
 """
 
 from __future__ import annotations
@@ -171,28 +174,35 @@ class RenderedPrompt:
 
 
 class ChatTemplate:
-    def __init__(self, source: str, tokenizer: Tokenizer, control_tokens: Optional[Sequence[str]] = None):
+    def __init__(
+        self, source: str, tokenizer: Tokenizer, control_tokens: Optional[Sequence[str]] = None, boundary_tokens: Sequence[str] = ()
+    ):
+        """``boundary_tokens``: added tokens the architecture slices sequences at (its ``Vocab`` members). They are
+        control tokens whatever the template does with them: a template that never writes ``<think>`` (an Instruct
+        model sharing a Thinking model's vocabulary) must still not let message text produce its id."""
         self.source = source
         self.tokenizer = tokenizer
         self._template = _compile(source)
         if control_tokens is None:
             control_tokens = self.default_control_tokens()
-        longest_first = sorted(set(control_tokens), key=len, reverse=True)
+        longest_first = sorted(set(control_tokens) | set(boundary_tokens), key=len, reverse=True)
         self.control_tokens = tuple(longest_first)
         self._control_re = re.compile("|".join(map(re.escape, longest_first)) or "(?!)")
         all_added = sorted(tokenizer.added_tokens, key=len, reverse=True)
         added_re = "|".join(map(re.escape, all_added)) or "(?!)"
         self._markers_re = re.compile(f"{MARK_START}({added_re}){MARK_END}|[{MARK_START}{MARK_END}]")
+        # A marked added token, a template-written added token, or a lone marker.
+        self._scan_re = re.compile(f"{MARK_START}({added_re}){MARK_END}|({added_re})|[{MARK_START}{MARK_END}]")
 
     @classmethod
-    def from_model_dir(cls, model_dir: str | Path, tokenizer: Tokenizer) -> "ChatTemplate":
+    def from_model_dir(cls, model_dir: str | Path, tokenizer: Tokenizer, boundary_tokens: Sequence[str] = ()) -> "ChatTemplate":
         source = load_chat_template(model_dir, tokenizer.config)
         if source is None:
             raise ChatTemplateError(f"{model_dir} has no chat template")
         control = tokenizer.config.get("chat_control_tokens")
         if control is not None:
             control = [t.content for t in tokenizer.added_tokens.values() if t.special or t.content in set(control)]
-        return cls(source, tokenizer, control)
+        return cls(source, tokenizer, control, boundary_tokens)
 
     def default_control_tokens(self) -> List[str]:
         """Special added tokens, plus non-whitespace added tokens the template writes itself."""
@@ -248,19 +258,58 @@ class ChatTemplate:
         return RenderedPrompt(text)
 
     def encode(self, text: str) -> List[int]:
-        """Encode a rendered (marked) prompt: marked control tokens as plain text, the rest normally. Lone markers
-        (split by template string methods) are dropped but still break the text."""
+        """Encode a rendered (marked) prompt. The template's added tokens split it into runs; a run holding a marked
+        token (or a lone marker left by a template string method) is encoded as plain text in one piece, every
+        other stretch normally."""
         tok = self.tokenizer
-        pieces = self._markers_re.split(text)
-        ids = tok.encode(pieces[0])
-        for index, piece in enumerate(pieces[1:], start=1):
-            if not piece:
+        segments: List[Tuple[str, bool, List[str]]] = []  # (text, plain, marked tokens in it)
+        run, marked, plain = [], [], False
+
+        def close_run() -> None:
+            nonlocal run, marked, plain
+            if run:
+                segments.append(("".join(run), plain, marked))
+            run, marked, plain = [], [], False
+
+        position = 0
+        for match in self._scan_re.finditer(text):
+            run.append(text[position : match.start()])
+            position = match.end()
+            if match.group(1) is not None:  # marked: data
+                run.append(match.group(1))
+                marked.append(match.group(1))
+                plain = True
+            elif match.group(2) is not None:  # the template's own token: a boundary
+                close_run()
+                segments.append((match.group(2), False, []))
+            else:  # lone marker
+                plain = True
+        run.append(text[position:])
+        close_run()
+
+        # Consecutive normal segments are encoded together, as one string.
+        ids: List[int] = []
+        pending: List[str] = []
+
+        def encode(piece: str, as_text: bool) -> List[int]:
+            if not ids:
+                return tok.encode_plain(piece) if as_text else tok.encode(piece)
+            return tok.encode_piece(piece, plain=as_text)
+
+        for piece, as_text, tokens in segments:
+            if not as_text:
+                pending.append(piece)
                 continue
-            as_text = index % 2 == 1
-            piece_ids = tok.encode_piece(piece, plain=as_text)
-            if as_text and tok.token_to_id(piece) in piece_ids:
-                raise ChatTemplateError(f"Can't encode {piece!r} as plain text: the tokenizer produces it from text")
+            if pending:
+                ids += encode("".join(pending), False)
+                pending = []
+            piece_ids = encode(piece, True)
+            forged = [t for t in tokens if tok.token_to_id(t) in piece_ids]
+            if forged:
+                raise ChatTemplateError(f"Can't encode {forged[0]!r} as plain text: the tokenizer produces it from text")
             ids += piece_ids
+        if pending:
+            ids += encode("".join(pending), False)
         return ids
 
     def unmarked_spans(self, text: str, token: str) -> List[Tuple[int, int]]:

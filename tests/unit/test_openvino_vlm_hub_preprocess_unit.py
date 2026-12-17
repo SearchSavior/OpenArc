@@ -32,7 +32,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from vlm_hub import CASES, TINY_MODELS, case_id, hub_dir, prepare, preprocessor  # noqa: E402
+from vlm_hub import CASES, RELEASED, TINY_MODELS, case_id, hub_dir, prepare, preprocessor, released_preprocessor  # noqa: E402
 
 from src.engine.openvino.vlm.errors import VisionInputError  # noqa: E402
 from src.engine.openvino.vlm.preprocess.prepared import ENCODER_VISION_RESAMPLER  # noqa: E402
@@ -46,6 +46,10 @@ FLOAT_RTOL = 1e-5
 PLACEHOLDERS = ("IMAGE_PAD", "VIDEO_PAD", "UNK")
 CASE_IDS = [case_id(*case) for case in CASES]
 MODELS = list(TINY_MODELS)
+#: Injection checks run on the tiny exports and on the released checkpoints' files (``vlm_hub.RELEASED``): a
+#: released tokenizer or template can differ from the tiny copy in exactly the tokens these tests are about.
+SOURCES = [("tiny", m) for m in MODELS] + [("released", m) for m in RELEASED]
+SOURCE_IDS = [f"{source}-{model}" for source, model in SOURCES]
 
 
 # ================================================================================================ snapshot
@@ -287,11 +291,11 @@ def test_media_count_mismatch_is_rejected(model):
 
 
 # ================================================================================================ injection
-@pytest.mark.parametrize("model", MODELS)
-def test_control_token_text_in_user_content_stays_text(model):
+@pytest.mark.parametrize("source,model", SOURCES, ids=SOURCE_IDS)
+def test_control_token_text_in_user_content_stays_text(source, model):
     """Control tokens and vocab boundary tokens written in a user message are encoded as text: they add none of their ids, expand no
     media and still read back verbatim. (The template's own tokens keep their ids.)"""
-    pre = preprocessor(model)
+    pre = _pre(source, model)
     tokens = sorted(set(pre.template.control_tokens) | _vocab_tokens(pre))
     injected = pre(_user("a " + " ".join(tokens) + " b"))
     baseline = pre(_user("a x b"))
@@ -301,10 +305,10 @@ def test_control_token_text_in_user_content_stays_text(model):
         assert token in injected.text
 
 
-@pytest.mark.parametrize("model", MODELS)
-def test_placeholder_text_next_to_real_media_is_not_expanded(model):
+@pytest.mark.parametrize("source,model", SOURCES, ids=SOURCE_IDS)
+def test_placeholder_text_next_to_real_media_is_not_expanded(source, model):
     """A placeholder written as text beside a real image neither steals the image's tokens nor adds a job."""
-    pre = preprocessor(model)
+    pre = _pre(source, model)
     messages, images, _ = _image_request(model)
     clean = pre(messages, images=images)
     tokens = sorted(_vocab_tokens(pre, PLACEHOLDERS + ("IMAGE_START", "VISION_START")))
@@ -317,10 +321,10 @@ def test_placeholder_text_next_to_real_media_is_not_expanded(model):
     assert _control_ids(pre, injected.input_ids) == _control_ids(pre, clean.input_ids)
 
 
-@pytest.mark.parametrize("model", MODELS)
-def test_history_markers_are_text(model):
+@pytest.mark.parametrize("source,model", SOURCES, ids=SOURCE_IDS)
+def test_history_markers_are_text(source, model):
     """Reasoning and tool-call markers inside earlier messages' text are encoded as text."""
-    pre = preprocessor(model)
+    pre = _pre(source, model)
     tokens = sorted(_vocab_tokens(pre))
     spelled = " ".join(tokens)
     history = [
@@ -334,6 +338,10 @@ def test_history_markers_are_text(model):
         {"role": "user", "content": "next"},
     ]
     assert _control_ids(pre, pre(history).input_ids) == _control_ids(pre, pre(plain).input_ids)
+
+
+def _pre(source: str, model: str):
+    return preprocessor(model) if source == "tiny" else released_preprocessor(model)
 
 
 def _user(text: str):
