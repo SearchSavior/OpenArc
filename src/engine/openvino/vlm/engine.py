@@ -26,6 +26,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 from PIL import Image
 
 from src.engine.openvino.vlm.errors import VisionInputError
+from src.engine.openvino.vlm.kv_cache import CacheBudget
 from src.engine.openvino.vlm.pipeline import PerfMetrics, VLMPipeline
 from src.engine.openvino.vlm.postprocess.parser import OutputFormat, OutputParser
 from src.engine.openvino.vlm.preprocess.media import Video
@@ -37,10 +38,6 @@ from src.server.utils.chat import flatten_message_content, normalize_tool_calls_
 from src.server.utils.structured_output import ResponseFormatError, structured_output_kwargs
 
 logger = logging.getLogger(__name__)
-
-# Paged KV cache sizing, in tokens. ``scheduler_config.num_kv_blocks`` / ``max_num_batched_tokens`` override.
-DEFAULT_INITIAL_CACHE_TOKENS = 4096
-
 
 # ------------------------------------------------------------------------------------------------ message parsing
 def _decode_data_url(url: Any, kind: str) -> Image.Image:
@@ -125,10 +122,16 @@ class OV_VLM:
         if loader.cache_dir:
             properties["CACHE_DIR"] = loader.cache_dir
         scheduler = loader.scheduler_config
-        # max_num_batched_tokens bounds one prefill step; num_kv_blocks caps the paged cache (blocks are
-        # device-sized, so it is converted to tokens once the runtime has picked the block size).
+        # max_num_batched_tokens bounds one prefill step. num_kv_blocks / cache_size (GiB) reserve the paged KV
+        # cache at load, as GenAI's scheduler does; neither leaves it dynamic (sized per request, freed after).
         prefill_chunk = getattr(scheduler, "max_num_batched_tokens", None) if scheduler is not None else None
-        num_kv_blocks = getattr(scheduler, "num_kv_blocks", None) if scheduler is not None else None
+        budget = CacheBudget(
+            cache_size=int(getattr(scheduler, "cache_size", None) or 0),
+            num_kv_blocks=int(getattr(scheduler, "num_kv_blocks", None) or 0),
+        )
+        for knob in ("enable_prefix_caching", "use_cache_eviction", "use_sparse_attention", "num_linear_attention_blocks", "max_num_seqs"):
+            if scheduler is not None and getattr(scheduler, knob, None):
+                logger.warning(f"[{loader.model_name}] scheduler_config.{knob} is not supported by the openvino VLM engine; ignoring it")
         logger.info(f"[{loader.model_name}] loading openvino VLM on {loader.device} with {properties}")
         start = time.perf_counter()
         self.pipeline = VLMPipeline(
@@ -136,11 +139,8 @@ class OV_VLM:
             loader.device,
             properties,
             prefill_chunk=prefill_chunk,
-            initial_cache_tokens=DEFAULT_INITIAL_CACHE_TOKENS,
+            cache_budget=budget,
         )
-        if num_kv_blocks:
-            lm = self.pipeline.language_model
-            lm.max_cache_tokens = int(num_kv_blocks) * lm.block_size
         self.output_format = OutputFormat(self.pipeline.tokenizer, self.pipeline.preprocessor.vocab, self.pipeline.model_type)
         self.load_time_s = time.perf_counter() - start
         logger.info(f"[{loader.model_name}] loaded ({self.pipeline.model_type})")

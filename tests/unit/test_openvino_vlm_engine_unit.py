@@ -17,6 +17,7 @@ from src.engine.openvino.vlm.errors import VisionInputError
 from src.engine.openvino.vlm.pipeline import GenerationResult, PerfMetrics
 from src.engine.openvino.vlm.postprocess.parser import OutputFormat
 from src.engine.openvino.vlm.text.vocab import Vocab
+from src.engine.openvino.vlm.kv_cache import CacheBudget
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
 from src.engine.openvino.vlm.text.tokenizer import Tokenizer
 from src.engine.openvino.vlm.sampler import GenerationConfig
@@ -295,15 +296,14 @@ def test_runtime_failure_still_marks_inference_error():
     assert isinstance(done.error, RuntimeError) and done.request_error is None
 
 
-def test_load_model_maps_scheduler_settings(monkeypatch):
+def _load_with_scheduler(monkeypatch, scheduler_config):
     created = {}
 
     class FakePipeline:
         model_type = "qwen3_vl"
 
-        def __init__(self, path, device, properties, prefill_chunk=None, initial_cache_tokens=None):
-            created.update(path=path, device=device, properties=properties, prefill_chunk=prefill_chunk)
-            self.language_model = SimpleNamespace(block_size=32, max_cache_tokens=None)
+        def __init__(self, path, device, properties, prefill_chunk=None, cache_budget=None):
+            created.update(path=path, device=device, properties=properties, prefill_chunk=prefill_chunk, cache_budget=cache_budget)
             self.tokenizer = "tok"
             self.preprocessor = SimpleNamespace(vocab="vocab")
 
@@ -311,14 +311,37 @@ def test_load_model_maps_scheduler_settings(monkeypatch):
     monkeypatch.setattr(engine_module, "OutputFormat", lambda tokenizer, vocab, model_type: ("format", tokenizer, vocab, model_type))
     load = ModelLoadConfig(
         model_path="/m", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="GPU",
-        runtime_config={"KV_CACHE_PRECISION": "u8"}, cache_dir="/cache",
-        scheduler_config={"max_num_batched_tokens": 256, "num_kv_blocks": 10},
+        runtime_config={"KV_CACHE_PRECISION": "u8"}, cache_dir="/cache", scheduler_config=scheduler_config,
     )
     engine = OV_VLM(load)
     engine.load_model(load)
-    assert created == {"path": "/m", "device": "GPU", "properties": {"KV_CACHE_PRECISION": "u8", "CACHE_DIR": "/cache"}, "prefill_chunk": 256}
-    assert engine.pipeline.language_model.max_cache_tokens == 320
+    return engine, created
+
+
+def test_load_model_maps_scheduler_settings(monkeypatch):
+    engine, created = _load_with_scheduler(monkeypatch, {"max_num_batched_tokens": 256, "num_kv_blocks": 10, "cache_size": 3})
+    assert created == {
+        "path": "/m", "device": "GPU", "properties": {"KV_CACHE_PRECISION": "u8", "CACHE_DIR": "/cache"},
+        "prefill_chunk": 256, "cache_budget": CacheBudget(cache_size=3, num_kv_blocks=10),
+    }
     assert engine.output_format == ("format", "tok", "vocab", "qwen3_vl")
+
+
+@pytest.mark.parametrize(
+    "scheduler_config, budget",
+    [(None, CacheBudget()), ({}, CacheBudget()), ({"cache_size": 2}, CacheBudget(cache_size=2)), ({"num_kv_blocks": 7}, CacheBudget(num_kv_blocks=7))],
+)
+def test_scheduler_config_becomes_the_cache_budget(monkeypatch, scheduler_config, budget):
+    _, created = _load_with_scheduler(monkeypatch, scheduler_config)
+    assert created["cache_budget"] == budget
+    assert created["cache_budget"].fixed == (budget != CacheBudget())
+
+
+def test_unsupported_scheduler_knobs_are_reported(monkeypatch, caplog):
+    with caplog.at_level("WARNING"):
+        _load_with_scheduler(monkeypatch, {"enable_prefix_caching": True, "max_num_seqs": 4})
+    text = caplog.text
+    assert "enable_prefix_caching is not supported" in text and "max_num_seqs is not supported" in text
 
 
 def test_worker_keeps_the_engine_parsed_message():

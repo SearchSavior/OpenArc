@@ -14,6 +14,7 @@ One sequence runs at a time. Calls are not thread-safe; the OpenArc worker seria
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -26,6 +27,7 @@ import openvino as ov
 
 from src.engine.openvino.vlm.embedder import EmbeddedPrompt, PromptEmbedder
 from src.engine.openvino.vlm.ir import ir_path
+from src.engine.openvino.vlm.kv_cache import CacheBudget, reservation_tokens
 from src.engine.openvino.vlm.paged import PagedLanguageModel
 from src.engine.openvino.vlm.preprocess.base import Preprocessor, read_json
 from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
@@ -80,7 +82,8 @@ class VLMPipeline:
     :param properties: Compile properties for every IR (``INFERENCE_PRECISION_HINT``, ``KV_CACHE_PRECISION``,
         ``CACHE_DIR``...).
     :param prefill_chunk: Prompt tokens per prefill step; ``None`` prefills the whole prompt at once.
-    :param initial_cache_tokens / max_cache_tokens: Initial and maximum size of the paged KV cache in tokens.
+    :param cache_budget: KV cache reservation (``scheduler_config`` ``cache_size`` / ``num_kv_blocks``): reserved at
+        load when set; otherwise each request reserves its own cache and frees it when it ends (``kv_cache``).
     """
 
     def __init__(
@@ -89,8 +92,7 @@ class VLMPipeline:
         device: str = "CPU",
         properties: Optional[Mapping[str, Any]] = None,
         prefill_chunk: Optional[int] = None,
-        initial_cache_tokens: int = 2048,
-        max_cache_tokens: Optional[int] = None,
+        cache_budget: CacheBudget = CacheBudget(),
         core: Optional[ov.Core] = None,
         preprocessor: Optional[Preprocessor] = None,
     ):
@@ -109,8 +111,7 @@ class VLMPipeline:
             self.core,
             device,
             self.properties,
-            initial_tokens=initial_cache_tokens,
-            max_cache_tokens=max_cache_tokens,
+            budget=cache_budget,
         )
         self.embedder.bind(self.language_model)
         self.default_generation_config = GenerationConfig.from_model_dir(self.model_dir)
@@ -168,15 +169,23 @@ class VLMPipeline:
         return logits
 
     def stream(self, prepared: PreparedPrompt, config: Optional[GenerationConfig] = None, metrics: Optional[PerfMetrics] = None) -> Iterator[int]:
-        """Yield generated token ids; ``metrics`` (if given) is filled as generation proceeds."""
+        """Yield generated token ids; ``metrics`` (if given) is filled as generation proceeds. A dynamic KV cache is
+        reserved for the request up front and freed when the generator finishes or is closed."""
         config = config or self.default_generation_config
         metrics = metrics if metrics is not None else PerfMetrics()
         self._cancel.clear()
         self._finish_reason = "length"
+        try:
+            yield from self._stream(prepared, config, metrics)
+        finally:
+            self.language_model.clear()
+
+    def _stream(self, prepared: PreparedPrompt, config: GenerationConfig, metrics: PerfMetrics) -> Iterator[int]:
         start = time.perf_counter()
         prompt = self.embedder.embed(prepared)
         metrics.embed_s = time.perf_counter() - start
         metrics.num_input_tokens = len(prompt)
+        self.language_model.reserve(reservation_tokens(len(prompt), config.max_new_tokens))
         sampler = Sampler(config, prepared.input_ids, prepared.suppressed_token_ids)
         logits = self.prefill(prompt)
         if logits is None:
@@ -215,11 +224,12 @@ class VLMPipeline:
         tokens: List[int] = []
         start = time.perf_counter()
         finish = None
-        for token in self.stream(prepared, config, metrics):
-            tokens.append(token)
-            if on_token is not None and on_token(token):
-                finish = "stop"
-                break
+        with contextlib.closing(self.stream(prepared, config, metrics)) as stream:  # frees a dynamic cache on early stop
+            for token in stream:
+                tokens.append(token)
+                if on_token is not None and on_token(token):
+                    finish = "stop"
+                    break
         metrics.generate_s = time.perf_counter() - start
         return GenerationResult(tokens, finish or self._finish_reason, metrics)
 

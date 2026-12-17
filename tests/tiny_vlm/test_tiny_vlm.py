@@ -160,11 +160,11 @@ def test_parity_with_hf_temporal_groups(model, tmp_path):
 
 @pytest.mark.parametrize("model", list(TINY_MODELS))
 def test_chunked_prefill_and_cache_growth_match_one_shot(model):
-    """A 7-token prefill chunk and a 16-token initial KV cache (grown on demand) give the one-shot result."""
+    """7-token prefill chunks (the cache grows on demand between them) give the one-shot result."""
     mode = MODES[model][-1]
     whole = _pipeline(model)
     _, inputs = _inputs(whole, mode)
-    chunked = _pipeline(model, prefill_chunk=7, initial_cache_tokens=16)
+    chunked = _pipeline(model, prefill_chunk=7)
     a, b = _first_logits(whole, inputs), _first_logits(chunked, inputs)
     scale = float(np.abs(a).max())
     assert float(np.abs(a - b).max()) / max(scale, 1e-9) < LOGITS_RTOL

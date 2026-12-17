@@ -11,15 +11,12 @@ two rewrites the OpenVINO GenAI continuous-batching pipeline applies (``prepare_
 2. A ``Gather`` of ``sampled_tokens_indices`` in front of the LM head (``apply_gather_before_matmul_transformation``),
    so a prefill only computes the logits of the tokens that are sampled.
 
-The cache inputs are then laid out the way GenAI's cache managers lay them out:
-
-* ``*cache.N`` inputs (``key_cache``, ``value_cache``, the QSA ``index_key_cache`` / ``index_block_rope_cache`` /
-  ``block_index_keys_cache``): dim 0 is the block count. A block holds 32 tokens on CPU and 16 on GPU, 256 when the
-  GPU plugin picked XAttention.
-* ``*_table.N`` inputs (``conv_state_table``, ``gated_delta_state_table``): one row per sequence. Each linear-
-  attention paging group (inputs ``<prefix>block_indices``, ``<prefix>block_indices_begins``, ``<prefix>past_lens``,
-  ``<prefix>cache_interval``; discovered the way GenAI's ``ModelRunner`` does, from the ``block_indices_begins``
-  suffix) reads and writes the sequence's row, with ``cache_interval`` 0 (no intermediate snapshots).
+The cache inputs are laid out, sized and reserved the way GenAI's cache managers do it (``kv_cache``): block caches
+paged on dim 0 (32 tokens a block on CPU, 16 on GPU, 256 with XAttention), linear-attention tables one row per
+sequence. Each linear-attention paging group (inputs ``<prefix>block_indices``, ``<prefix>block_indices_begins``,
+``<prefix>past_lens``, ``<prefix>cache_interval``; discovered the way GenAI's ``ModelRunner`` does, from the
+``block_indices_begins`` suffix) reads and writes the sequence's row, with ``cache_interval`` 0 (no intermediate
+snapshots).
 
 This runtime drives one sequence at a time. Inputs are bound by any of a port's tensor names: the transformation
 can leave a generated name first (lfm3's ``position_ids`` port is listed as ``309``).
@@ -29,22 +26,26 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 from dataclasses import dataclass, field
-from typing import Dict, Mapping, Optional
+from typing import Callable, Dict, Mapping, Optional
 
 import numpy as np
 import openvino as ov
 from openvino import opset13 as ops
 
+from src.engine.openvino.vlm.kv_cache import (
+    BLOCK_CACHE_RE,
+    LA_TABLE_RE,
+    CacheBudget,
+    CacheLayout,
+    PagedCache,
+    cpu_available_memory,
+    gpu_available_memory,
+    plan_kv_blocks,
+)
+
 logger = logging.getLogger(__name__)
 
-CPU_BLOCK_SIZE = 32
-GPU_BLOCK_SIZE = 16
-GPU_XATTENTION_BLOCK_SIZE = 256
-
-_BLOCK_CACHE_RE = re.compile(r".*cache\.\d+$")
-_LA_TABLE_RE = re.compile(r".*_table\.\d+$")
 _LA_GROUP_SUFFIX = "block_indices_begins"
 
 # PA inputs this runtime fills itself; anything else must be supplied through ``extra_inputs``.
@@ -150,6 +151,11 @@ class PagedLanguageModel:
 
     ``forward`` appends ``T`` new tokens after ``past_len`` cached ones and returns the logits of the last
     ``num_sampled`` of them. ``past_len=0`` starts a new sequence in the same cache.
+
+    :param budget: The KV cache reservation (``kv_cache.plan_kv_blocks``): fixed blocks reserved now, or a dynamic
+        cache sized per request with ``reserve`` and freed with ``clear``.
+    :param available_memory: Bytes the device can give the caches, given the number of cache tensors; defaults to
+        GenAI's measure for the device (tests pass their own).
     """
 
     def __init__(
@@ -158,33 +164,25 @@ class PagedLanguageModel:
         core: ov.Core,
         device: str = "CPU",
         properties: Optional[Mapping] = None,
-        initial_tokens: int = 2048,
-        max_cache_tokens: Optional[int] = None,
+        budget: CacheBudget = CacheBudget(),
+        available_memory: Optional[Callable[[int], int]] = None,
     ):
         prepare_model_for_paged_attention(model)
         self.compiled = core.compile_model(model, device, dict(properties or {}))
         self.request = self.compiled.create_infer_request()
         devices = list(self.compiled.get_property("EXECUTION_DEVICES"))
         self.is_gpu = bool(devices) and all("GPU" in d for d in devices)
-        self._context = self.compiled.get_context() if self.is_gpu else None
-        self.max_cache_tokens = max_cache_tokens
+        context = self.compiled.get_context() if self.is_gpu else None
+        self.budget = budget
 
         self.input_names: set[str] = set()
         self._ports: Dict[str, ov.Output] = {}
-        self._block_caches: Dict[str, ov.Output] = {}
-        self._la_tables: Dict[str, ov.Output] = {}
         la_prefixes: list[str] = []
         for port in self.compiled.inputs:
             names = port.get_names()
             self.input_names |= names
             for name in names:
                 self._ports[name] = port
-            canonical = next((n for n in names if not n.isdigit()), port.get_any_name())
-            if _BLOCK_CACHE_RE.match(canonical):
-                self._block_caches[canonical] = port
-            elif _LA_TABLE_RE.match(canonical):
-                self._la_tables[canonical] = port
-            for name in names:
                 if name.endswith(_LA_GROUP_SUFFIX) and name != _LA_GROUP_SUFFIX:
                     la_prefixes.append(name[: -len(_LA_GROUP_SUFFIX)])
         self._la_groups = [_LinearAttentionGroup(prefix) for prefix in sorted(set(la_prefixes))]
@@ -194,37 +192,29 @@ class PagedLanguageModel:
         self.extra_input_names = set()
         for port in self.compiled.inputs:
             names = port.get_names()
-            if any(
-                n in _CORE_INPUTS or n in la_inputs or _BLOCK_CACHE_RE.match(n) or _LA_TABLE_RE.match(n) for n in names
-            ):
+            if any(n in _CORE_INPUTS or n in la_inputs or BLOCK_CACHE_RE.match(n) or LA_TABLE_RE.match(n) for n in names):
                 continue
             named = sorted(n for n in names if not n.isdigit())
             if named:
                 self.extra_input_names.add(named[0])
 
-        value_caches = [p for n, p in self._block_caches.items() if n.startswith("value_cache.")]
-        if self.is_gpu:
-            xattn = bool(value_caches) and value_caches[0].get_partial_shape()[2].get_length() == GPU_XATTENTION_BLOCK_SIZE
-            self.block_size = GPU_XATTENTION_BLOCK_SIZE if xattn else GPU_BLOCK_SIZE
-        else:
-            self.block_size = CPU_BLOCK_SIZE
-        for name, port in self._block_caches.items():
-            shape = port.get_partial_shape()
-            if name.startswith(("key_cache.", "value_cache.", "index_key_cache.")) and shape.rank.get_length() >= 3:
-                dim = shape[2]
-                if dim.is_static and dim.get_length() != self.block_size:
-                    raise RuntimeError(f"{name} holds {dim.get_length()} tokens per block, expected {self.block_size}")
-
-        if self.max_cache_tokens is not None:
-            initial_tokens = min(initial_tokens, self.max_cache_tokens)
-        self.num_blocks = 0
-        self._caches: Dict[str, ov.Tensor] = {}
-        self._allocate_blocks(max(1, math.ceil(initial_tokens / self.block_size)))
-        self._tables: Dict[str, ov.Tensor] = {}
-        for name, port in self._la_tables.items():
-            tensor = self._new_tensor(port, 1)
-            self._tables[name] = tensor
-            self.request.set_tensor(port, tensor)
+        self.layout = CacheLayout.from_ports(list(self.compiled.inputs), self.is_gpu)
+        self.block_size = self.layout.block_size
+        if available_memory is None:
+            if self.is_gpu:
+                execution_device = devices[0]
+                available_memory = lambda tensors: gpu_available_memory(core, execution_device, tensors)  # noqa: E731
+            else:
+                available_memory = lambda tensors: cpu_available_memory()  # noqa: E731
+        tensors = self.layout.num_cache_tensors
+        fixed_blocks = plan_kv_blocks(self.layout, budget, available_memory(tensors)) if budget.fixed else None
+        # GenAI caps dynamic growth by free memory on GPU only.
+        spare = (lambda: available_memory(tensors)) if self.is_gpu and fixed_blocks is None else None
+        self.cache = PagedCache(self.layout, self.request, context, fixed_blocks, spare)
+        if fixed_blocks is not None:
+            logger.info(
+                "Reserved %d KV blocks of %d tokens (%d bytes)", fixed_blocks, self.block_size, self.cache.allocated_bytes
+            )
 
         self._buffers: Dict[str, np.ndarray] = {}
         logits = next(o for o in self.compiled.outputs if "logits" in o.get_names())
@@ -234,52 +224,18 @@ class PagedLanguageModel:
         self.position_rank = position_port.get_partial_shape().rank.get_length() if position_port is not None else 0
 
     # --------------------------------------------------------------------------------------------- caches
-    def _new_tensor(self, port: ov.Output, rows: int) -> ov.Tensor:
-        shape = port.get_partial_shape()
-        dims = [rows] + [shape[i].get_length() for i in range(1, shape.rank.get_length())]
-        if self._context is not None:
-            return self._context.create_tensor(port.get_element_type(), ov.Shape(dims), {})
-        tensor = ov.Tensor(port.get_element_type(), ov.Shape(dims))
-        return tensor
+    @property
+    def num_blocks(self) -> int:
+        return self.cache.num_blocks
 
-    def _allocate_blocks(self, num_blocks: int) -> None:
-        for name, port in self._block_caches.items():
-            tensor = self._new_tensor(port, num_blocks)
-            old = self._caches.get(name)
-            if old is not None:
-                end = list(old.get_shape())
-                begin = [0] * len(end)
-                if self._context is not None:
-                    ov.RemoteTensor(tensor, ov.Coordinate(begin), ov.Coordinate(end)).copy_from(old)
-                else:
-                    old.copy_to(ov.Tensor(tensor, ov.Coordinate(begin), ov.Coordinate(end)))
-            self._caches[name] = tensor
-            self.request.set_tensor(port, tensor)
-        self.num_blocks = num_blocks
+    def reserve(self, tokens: int) -> None:
+        """Room for a request of ``tokens`` cached tokens, in one allocation (no-op for a fixed reservation that
+        holds it; ``CacheCapacityError`` if it does not)."""
+        self.cache.reserve(tokens)
 
-    def ensure_capacity(self, total_tokens: int) -> None:
-        if self.max_cache_tokens is not None and total_tokens > self.max_cache_tokens:
-            raise RuntimeError(
-                f"The sequence needs {total_tokens} cached tokens; the cache is limited to {self.max_cache_tokens}"
-            )
-        needed = math.ceil(total_tokens / self.block_size)
-        if needed > self.num_blocks:
-            grown = max(needed, 2 * self.num_blocks)
-            if self.max_cache_tokens is not None:
-                grown = min(grown, math.ceil(self.max_cache_tokens / self.block_size))
-            logger.debug("Growing the paged KV cache from %d to %d blocks", self.num_blocks, grown)
-            self._allocate_blocks(grown)
-
-    def _reset_linear_attention_state(self) -> None:
-        """A new sequence starts from a zero linear-attention state (GenAI queues the same zeroing before a
-        sequence's first step: the paged kernels read the row even at past_len 0)."""
-        for name, tensor in self._tables.items():
-            if self._context is not None:
-                zero = ov.Tensor(tensor.get_element_type(), tensor.get_shape())
-                zero.data[...] = 0
-                tensor.copy_from(zero)
-            else:
-                tensor.data[...] = 0
+    def clear(self) -> None:
+        """Free a dynamic cache between requests (a fixed reservation stays)."""
+        self.cache.clear()
 
     # --------------------------------------------------------------------------------------------- inputs
     def _set(self, name: str, value: np.ndarray) -> None:
@@ -303,7 +259,7 @@ class PagedLanguageModel:
         if tokens == 0:
             raise ValueError("forward() needs at least one token")
         total = past_len + tokens
-        self.ensure_capacity(total)
+        self.cache.grow_for(total)
         num_blocks = math.ceil(total / self.block_size)
 
         self._set("inputs_embeds", np.ascontiguousarray(step.inputs_embeds, dtype=np.float32))
@@ -333,7 +289,7 @@ class PagedLanguageModel:
             self._set("score_aggregation_window", np.zeros([0], dtype=np.int32))
         if self._la_groups:
             if past_len == 0:
-                self._reset_linear_attention_state()
+                self.cache.zero_tables()
             for group in self._la_groups:
                 self._set(group.prefix + "block_indices", np.array([0, 0], dtype=np.int32))
                 self._set(group.prefix + "block_indices_begins", np.array([0, 2], dtype=np.int32))
@@ -347,8 +303,7 @@ class PagedLanguageModel:
         return np.array(logits.reshape(-1, self.vocab_size)[-num_sampled:], dtype=np.float32)
 
     def release(self) -> None:
-        self._caches.clear()
-        self._tables.clear()
+        self.cache.release()
         self._buffers.clear()
         self.request = None
         self.compiled = None
