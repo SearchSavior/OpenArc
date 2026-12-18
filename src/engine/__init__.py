@@ -1,9 +1,21 @@
+"""Inference engines. Names resolve lazily so importing one engine (e.g. the genai-free VLM path) does not import
+every backend's dependencies."""
 
-from src.engine.ov_genai.llm import OVGenAI_LLM
-from src.engine.ov_genai.vlm import OVGenAI_VLM
-from src.engine.ov_genai.whisper import OVGenAI_Whisper
-from src.engine.openvino.kokoro import OV_Kokoro
+from importlib import import_module
 
-from src.engine.ov_genai.streamers import ChunkStreamer
+_EXPORTS = {
+    "OVGenAI_LLM": "src.engine.ov_genai.llm",
+    "OVGenAI_VLM": "src.engine.ov_genai.vlm",
+    "OVGenAI_Whisper": "src.engine.ov_genai.whisper",
+    "OV_Kokoro": "src.engine.openvino.kokoro",
+    "OV_VLM": "src.engine.openvino.engine",
+    "ChunkStreamer": "src.engine.ov_genai.streamers",
+}
 
-__all__ = ["OVGenAI_LLM", "ChunkStreamer", "OVGenAI_VLM", "OVGenAI_Whisper", "OV_Kokoro"]
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        return getattr(import_module(_EXPORTS[name]), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

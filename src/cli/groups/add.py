@@ -20,6 +20,26 @@ from ..modules.config_options import (
     resolve_config_values,
 )
 from ..utils import validate_model_path, resolve_tool_call_parser
+from src.engine.openvino.model_type import ArcModelType, is_arc_model_type
+from src.server.schemas.registration import ModelType
+
+
+class MaxModelLenType(click.ParamType):
+    """``--max-model-len``: tokens, ``32k`` / ``32K`` / ``1M``, or ``auto`` / ``-1``; written as given."""
+
+    name = "max_model_len"
+
+    def convert(self, value, param, ctx):
+        if value is None:
+            return None
+        from src.engine.openvino.kv_cache import parse_max_model_len  # imports OpenVINO: only when used
+
+        try:
+            parse_max_model_len(value)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from None
+        text = str(value).strip()
+        return int(text) if text.lstrip("-").isdigit() else text
 
 
 class ContextWindowType(click.ParamType):
@@ -70,13 +90,11 @@ class ContextWindowType(click.ParamType):
     required=True,
     help='Engine used to load the model (ovgenai, openvino, optimum)')
 @click.option('--model-type', '--mt',
-    type=click.Choice([
-        'llm', 'vlm', 'whisper', 'qwen3_asr', 'kokoro',
-        'qwen3_tts_custom_voice', 'qwen3_tts_voice_design', 'qwen3_tts_voice_clone',
-        'emb', 'rerank', 'diffusion',
-    ]),
+    type=click.Choice([t.value for t in ModelType]),
     required=True,
-    help='Model type (llm, vlm, whisper, qwen3_asr, kokoro, qwen3_tts_custom_voice, qwen3_tts_voice_design, qwen3_tts_voice_clone, emb, rerank, diffusion)')
+    help='Model type: llm, vlm, whisper, qwen3_asr, kokoro, qwen3_tts_custom_voice, qwen3_tts_voice_design, '
+    'qwen3_tts_voice_clone, emb, rerank, diffusion; with --engine openvino, the model\'s config.json model_type ('
+    + ', '.join(t.value for t in ArcModelType) + ').')
 @click.option('--device', '--d',
     required=True,
     help='Device(s) to load the model on.')
@@ -110,6 +128,14 @@ class ContextWindowType(click.ParamType):
     required=False,
     default=None,
     help='Tool-call output format for this model (qwen35 XML, hermes JSON, gemma4 call syntax, or museglimmer Harmony atem). llm/vlm only; required for tool calling.')
+@click.option('--max-model-len',
+    type=MaxModelLenType(),
+    required=False,
+    default=None,
+    help="openvino VLM engine: prompt + generated tokens of one request (vLLM's max_model_len). "
+    "The KV cache for it is reserved once at load; the load fails if it does not fit in free device memory. "
+    "Omit for the model's own limit from config.json; an integer or 32k / 32K / 1M; 'auto' (or -1) for the "
+    "model's limit capped by free memory.")
 @click.option('--context-window', '--cw',
     type=ContextWindowType(),
     required=False,
@@ -122,7 +148,7 @@ class ContextWindowType(click.ParamType):
     "model's real max_position_embeddings triggers a loud warning on `openarc serve`/`openarc load`.")
 @config_options
 @click.pass_context
-def add(ctx, model_path, model_name, engine, model_type, device, runtime_config, cache_dir, draft_model_path, draft_device, num_assistant_tokens, assistant_confidence_threshold, tool_call_parser, context_window, **config_values):
+def add(ctx, model_path, model_name, engine, model_type, device, runtime_config, cache_dir, draft_model_path, draft_device, num_assistant_tokens, assistant_confidence_threshold, tool_call_parser, max_model_len, context_window, **config_values):
     """- Add a model configuration to the config file.
 
     \b
@@ -158,7 +184,7 @@ def add(ctx, model_path, model_name, engine, model_type, device, runtime_config,
     # An explicit CACHE_DIR in --runtime-config wins. Resolved to an absolute
     # path here because runtime_config values are passed to OpenVINO verbatim,
     # unlike model_path they are not resolved against the config file.
-    if model_type in ("llm", "vlm"):
+    if model_type in ("llm", "vlm") or is_arc_model_type(model_type):
         parsed_runtime_config.setdefault(
             "CACHE_DIR", str((Path(model_path) / "model_cache").resolve())
         )
@@ -208,6 +234,9 @@ def add(ctx, model_path, model_name, engine, model_type, device, runtime_config,
         entry["load_config"]["num_assistant_tokens"] = num_assistant_tokens
     if assistant_confidence_threshold is not None:
         entry["load_config"]["assistant_confidence_threshold"] = assistant_confidence_threshold
+
+    if max_model_len is not None:
+        entry["load_config"]["max_model_len"] = max_model_len
 
     if tool_call_parser:
         entry["load_config"]["tool_call_parser"] = tool_call_parser

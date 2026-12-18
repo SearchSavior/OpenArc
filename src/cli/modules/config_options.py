@@ -210,7 +210,7 @@ def config_options(command):
 def _group_label(dest: str) -> str:
     """Human label for a help group, naming the model types the key serves."""
     if dest == SAMPLER_BLOCK:
-        return f"{dest}   ·   {', '.join(sorted(SAMPLER_MODEL_TYPES))}"
+        return f"{dest}   ·   llm, vlm, openvino engine model types"
     if dest == SHARED_TTS_BLOCK:
         return f"{dest}   ·   {QWEN3_TTS_PREFIX}*"
     if dest == SCHEDULER_DEST:

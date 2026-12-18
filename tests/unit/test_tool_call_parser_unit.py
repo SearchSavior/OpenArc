@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 
 import src.server.routes.openai as openai_routes
 from src.engine.ov_genai.tool_parse import gemma4, hermes, museglimmer, qwen35
-from src.server.schemas.registration import ModelType, ToolCallParser
+from src.server.schemas.registration import EngineType, ModelType, ToolCallParser
 from src.server.schemas.requests_openai import OpenAIChatCompletionRequest
 from src.server.utils.chat import flatten_messages, normalize_tool_calls_for_template
 from src.cli.utils import resolve_tool_call_parser, TOOL_CALL_TYPES
@@ -73,6 +73,7 @@ class _FakeRegistry:
         tool_call_parser: Optional[str],
         model_config_blocks: Optional[Dict[str, Dict[str, Any]]] = None,
         model_type: str = "llm",
+        engine: str = "ovgenai",
     ) -> None:
         class _Lock:
             async def __aenter__(self) -> "_Lock":
@@ -88,6 +89,7 @@ class _FakeRegistry:
             "fake-id": SimpleNamespace(
                 model_name="demo-model",
                 model_type=ModelType(model_type),
+                engine=EngineType(engine),
                 tool_call_parser=(
                     ToolCallParser(tool_call_parser) if tool_call_parser else None
                 ),
@@ -1486,3 +1488,63 @@ def test_infer_invalid(tmp_path) -> None:
 
     assert resolve_tool_call_parser(str(tmp_path)) is None
 
+
+
+# ---- engine-parsed output (openvino engine model types) ----
+
+TOOLS = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {}}}}]
+
+
+@pytest.mark.asyncio
+async def test_engine_parsed_message_is_returned_as_is_without_a_tool_call_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    call = {"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+
+    class _Workers:
+        async def generate(self, model_name: str, generation_config: Any) -> Dict[str, Any]:
+            assert generation_config.tool_call_parser is None
+            return {
+                "text": "",
+                "message": {"message": {"role": "assistant", "content": None, "reasoning_content": "r", "tool_calls": [call]}, "finish_reason": "tool_calls"},
+                "metrics": {"input_token": 4, "new_token": 6, "total_token": 10},
+            }
+
+    monkeypatch.setattr(openai_routes, "_workers", _Workers())
+    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(None, model_type="qwen3_5", engine="openvino"))
+    request = OpenAIChatCompletionRequest(model="demo-model", messages=[{"role": "user", "content": "hi"}], tools=TOOLS, stream=False)
+    response = await openai_routes.openai_chat_completions(request, _DummyRequest())
+    choice = response["choices"][0]
+    assert choice == {"index": 0, "message": {"role": "assistant", "content": None, "reasoning_content": "r", "tool_calls": [call]}, "finish_reason": "tool_calls"}
+    assert response["usage"] == {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10}
+
+
+@pytest.mark.asyncio
+async def test_engine_parsed_stream_deltas_pass_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+
+    class _Workers:
+        async def stream_generate(self, model_name: str, generation_config: Any) -> AsyncIterator[Any]:
+            yield {"chat_delta": [{"reasoning_content": "thinking"}]}
+            yield {"chat_delta": [{"content": "ok"}, {"tool_calls": [call]}]}
+            yield {"metrics": {"input_token": 2, "new_token": 3, "total_token": 5}}
+
+        async def infer_cancel(self, request_id: str) -> None:
+            return None
+
+    monkeypatch.setattr(openai_routes, "_workers", _Workers())
+    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(None, model_type="qwen3_5", engine="openvino"))
+    request = OpenAIChatCompletionRequest(model="demo-model", messages=[{"role": "user", "content": "hi"}], tools=TOOLS, stream=True)
+    response = await openai_routes.openai_chat_completions(request, _DummyRequest())
+    payloads = [json.loads(p) for p in _extract_sse_payloads([c async for c in response.body_iterator]) if p != "[DONE]"]
+    deltas = [p["choices"][0]["delta"] for p in payloads[:-1]]
+    assert deltas == [{"reasoning_content": "thinking"}, {"content": "ok"}, {"tool_calls": [call]}]
+    assert payloads[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert payloads[-1]["usage"]["total_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_tools_without_parser_still_rejected_for_genai_engines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(None, model_type="vlm", engine="ovgenai"))
+    request = OpenAIChatCompletionRequest(model="demo-model", messages=[{"role": "user", "content": "hi"}], tools=TOOLS)
+    with pytest.raises(HTTPException) as exc:
+        await openai_routes.openai_chat_completions(request, _DummyRequest())
+    assert exc.value.status_code == 400

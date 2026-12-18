@@ -16,6 +16,7 @@ from src.server.schemas.registration import (
     ModelType,
     ToolCallParser,
 )
+from src.engine.openvino.model_type import ArcModelType
 from src.server.utils.context import (
     check_context_window_exceeded,
     resolve_context_window,
@@ -346,6 +347,8 @@ MODEL_CLASS_REGISTRY = {
     (EngineType.OV_OPTIMUM, ModelType.EMB): "src.engine.optimum.optimum_emb.Optimum_EMB",
     (EngineType.OV_OPTIMUM, ModelType.RERANK): "src.engine.optimum.optimum_rr.Optimum_RR",
     (EngineType.OV_GENAI, ModelType.DIFFUSION): "src.engine.ov_genai.diffusion.OVGenAI_Diffusion",
+    # Every model the openvino engine defines loads through one class; its model_type selects the definition.
+    **{(EngineType.OPENVINO, ModelType(t.value)): "src.engine.openvino.engine.OV_VLM" for t in ArcModelType},
 }
 
 async def create_model_instance(load_config: ModelLoadConfig) -> Any:
