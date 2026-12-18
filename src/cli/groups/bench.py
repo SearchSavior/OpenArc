@@ -13,6 +13,7 @@ from rich.table import Table
 
 from ..main import cli, console
 from ..utils import validate_model_path
+from src.server.schemas.registration import is_vision_language
 
 
 def _resolve_bench_device_label(configured_device: str) -> Tuple[str, str]:
@@ -154,7 +155,7 @@ def bench(ctx, model_name, input_tokens, max_tokens, runs, depth, temperature, t
         ctx.exit(1)
 
     model_type = (model_config.get('model_type') or 'llm').lower()
-    use_vlm_bench = model_type == 'vlm'
+    use_vlm_bench = is_vision_language(model_type)
     configured_device = str(model_config.get('device') or "").strip()
     resolved_device, hetero_notice = _resolve_bench_device_label(configured_device)
     runtime_config = model_config.get('runtime_config') or {}

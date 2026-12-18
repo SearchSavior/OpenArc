@@ -8,12 +8,11 @@ conv / gated-delta states, held in ``ReadValue``/``Assign`` pairs). Before compi
    The states become explicit cache inputs and the attention / linear-attention ops become their paged
    kernels: ``PagedAttentionExtension``, ``PagedSparseAttention`` + ``PagedQSAIndexer`` (qwen4),
    ``PagedGatedDeltaNet`` and ``PagedCausalConv1D`` (qwen3.5 / qwen4 / lfm3 / minicpm-v 4.7).
-2. A ``Gather`` of ``sampled_tokens_indices`` in front of the LM head the architecture's ``LMHead`` locates, so a
+2. A ``Gather`` of ``sampled_tokens_indices`` in front of the LM head the model's ``LMHead`` locates, so a
    prefill only computes the logits of the tokens that are sampled.
 
-The architecture's ``ModelDescription`` says what the compiled model must take, and the load checks it: the
-inputs a ``PagedStep`` carries (``position_ids`` in the description's layout, and the architecture's
-``LMInput`` members), the cache kinds of its states, and nothing else beyond the paging inputs this runtime fills.
+The model's ``ArcModelDesc`` says what the compiled model must take, and the load checks it: the inputs a
+``PagedStep`` carries (``position_ids`` in the definition's layout, and the model's ``LMInput`` members), the cache kinds of its states, and nothing else beyond the paging inputs this runtime fills.
 
 The cache (``kv_cache``) is read off the compiled model and reserved once, for ``max_model_len`` tokens: block caches
 paged on dim 0, linear-attention tables one row for the sequence. Each linear-attention paging group (inputs
@@ -36,10 +35,9 @@ import numpy as np
 import openvino as ov
 from openvino import opset13 as ops
 
-from src.engine.openvino.architecture import (
-    Architecture,
+from src.engine.openvino.model_desc import (
+    ArcModelDesc,
     LMHead,
-    ModelDescription,
     State,
     UnsupportedModelError,
     language_inputs,
@@ -102,7 +100,7 @@ class PagedStep:
     """Inputs of one forward call for one sequence.
 
     ``inputs_embeds``: [T, hidden]. ``inputs``: ``position_ids`` ([T], or [rows, T] for M-RoPE) and the
-    architecture's language-model inputs, already in the PA layout (``token_type_ids`` [T, 1] / ``visual_pos_masks``
+    model's language-model inputs, already in the PA layout (``token_type_ids`` [T, 1] / ``visual_pos_masks``
     [1, T] / ``deepstack_visual_embeds`` [layers, N, hidden] / ``per_layer_inputs`` and ``ngram_embeddings``
     [T, 1, layers, dim]).
     """
@@ -117,8 +115,8 @@ class PagedLanguageModel:
     ``forward`` appends ``T`` new tokens after ``past_len`` cached ones and returns the logits of the last
     ``num_sampled`` of them. ``past_len=0`` starts a new sequence in the same cache.
 
-    :param model: The export's stateful language model (``architecture.detect`` may have read it already).
-    :param architecture: What the model is; the load refuses a graph its description does not admit.
+    :param model: The export's stateful language model (``ArcModelDesc.validate`` may have read it already).
+    :param desc: What the model is; the load refuses a graph its definition does not admit.
     :param max_model_len: Tokens the cache is reserved for, at load (``kv_cache.plan_reservation``).
     :param fit_to_memory: Reserve for fewer tokens when ``max_model_len`` does not fit (``"auto"``).
     :param memory: What the device can give the cache; measured after compilation by default (tests pass their own).
@@ -128,24 +126,23 @@ class PagedLanguageModel:
         self,
         model: ov.Model,
         core: ov.Core,
-        architecture: Architecture,
+        desc: ArcModelDesc,
         device: str = "CPU",
         properties: Optional[Mapping] = None,
         max_model_len: int = 4096,
         fit_to_memory: bool = False,
         memory: Optional[Callable[[], DeviceMemory]] = None,
     ):
-        description = architecture.description
-        self.architecture = architecture
-        #: The architecture's language-model inputs this export takes (``LMInput`` values).
+        self.desc = desc
+        #: The model's language-model inputs this export takes (``LMInput`` values).
         self.inputs: FrozenSet[str] = language_inputs(model)
         self.states: FrozenSet[str] = language_states(model)
-        problems = [f"language model {d}" for d in description.lm_inputs.differences(self.inputs)]
-        problems += [f"cache states {d}" for d in description.states.differences(self.states)]
+        problems = [f"language model {d}" for d in desc.lm_inputs.differences(self.inputs)]
+        problems += [f"cache states {d}" for d in desc.states.differences(self.states)]
         if problems:
-            raise UnsupportedModelError(f"The language model is not {architecture.name}'s: {'; '.join(problems)}")
+            raise UnsupportedModelError(f"The language model is not {desc.name}'s: {'; '.join(problems)}")
 
-        prepare_model_for_paged_attention(model, description.lm_head)
+        prepare_model_for_paged_attention(model, desc.lm_head)
         self.compiled = core.compile_model(model, device, dict(properties or {}))
         self.request = self.compiled.create_infer_request()
         devices = list(self.compiled.get_property("EXECUTION_DEVICES"))
@@ -161,7 +158,7 @@ class PagedLanguageModel:
         #: What a ``PagedStep`` carries besides ``inputs_embeds``.
         self.step_inputs = frozenset({POSITIONS, *self.inputs})
         self._paging = [n for n in PAGING_INPUTS + OPTIONAL_PAGING_INPUTS if n in self._ports]
-        self._check(description)
+        self._check()
 
         probe = memory or (lambda: device_memory(core, devices[0] if devices else device))
         self.max_model_len = plan_reservation(self.layout, max_model_len, probe(), fit_to_memory)
@@ -175,11 +172,11 @@ class PagedLanguageModel:
         self._logits_port = self.compiled.output("logits")
         self.vocab_size = self._logits_port.get_partial_shape()[-1].get_length()
 
-    def _check(self, description: ModelDescription) -> None:
-        """Refuse a compiled model whose inputs are not those of ``description``."""
+    def _check(self) -> None:
+        """Refuse a compiled model whose inputs are not those of its definition."""
         problems = []
         position = self._ports.get(POSITIONS)
-        rows = description.position_rows
+        rows = self.desc.position_rows
         expected = [-1] if rows == 0 else [rows, -1]
         if position is None:
             problems.append("takes no position_ids")
@@ -187,7 +184,7 @@ class PagedLanguageModel:
             shape = position.get_partial_shape()
             got = [d.get_length() if d.is_static else -1 for d in shape] if shape.rank.is_static else None
             if got != expected:
-                problems.append(f"takes position_ids {shape}, the description lays them out as {expected}")
+                problems.append(f"takes position_ids {shape}, the definition lays them out as {expected}")
         missing = [n for n in PAGING_INPUTS if n not in self._ports]
         if missing:
             problems.append(f"lacks the paging inputs {missing}")
@@ -205,7 +202,7 @@ class PagedLanguageModel:
             if name not in self._ports:
                 problems.append(f"lacks the input {name}")
         if problems:
-            raise UnsupportedModelError(f"The paged {self.architecture.name} language model " + "; ".join(problems))
+            raise UnsupportedModelError(f"The paged {self.desc.name} language model " + "; ".join(problems))
 
     @property
     def num_blocks(self) -> int:

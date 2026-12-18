@@ -32,7 +32,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from vlm_hub import CASES, RELEASED, TINY_MODELS, architecture, case_id, hub_dir, prepare, preprocessor, released_preprocessor  # noqa: E402
+from vlm_hub import CASES, RELEASED, TINY_MODELS, case_id, desc, hub_dir, prepare, preprocessor, released_preprocessor  # noqa: E402
 
 from src.engine.openvino.errors import VisionInputError  # noqa: E402
 from src.engine.openvino.text import chat_template  # noqa: E402
@@ -155,37 +155,37 @@ def _control_ids(pre, ids) -> Counter:
 @pytest.mark.parametrize("model", MODELS)
 def test_loads_from_hub_json_alone(model):
     pre = preprocessor(model)
-    description = architecture(model).description
-    assert pre.architecture is architecture(model)
-    assert type(pre) is description.preprocessor and pre.vocab is description.vocab
-    assert pre.position_rows == description.position_rows
+    model_desc = desc(model)
+    assert pre.desc is model_desc
+    assert type(pre) is model_desc.preprocessor_class and pre.vocab is model_desc.vocab
+    assert pre.position_rows == model_desc.position_rows
     assert not any(p.suffix in (".safetensors", ".bin", ".py") for p in hub_dir(model).rglob("*"))
 
 
-def test_a_preprocessor_is_its_architectures():
-    """An architecture builds its own preprocessor class; another's is refused."""
+def test_a_preprocessor_is_its_models():
+    """A model builds its own preprocessor class; another's is refused."""
     from src.engine.openvino.preprocess.qwen import QwenVLPreprocessor
 
     gemma = "Gemma4ForConditionalGeneration"
     with pytest.raises(TypeError, match="Gemma4ForConditionalGeneration is preprocessed by Gemma4Preprocessor"):
-        QwenVLPreprocessor(hub_dir(gemma), architecture(gemma))
+        QwenVLPreprocessor(hub_dir(gemma), desc(gemma))
 
 
 def test_preprocessing_imports_no_inference_stack():
     """Preprocessing and output parsing run without transformers, torch, OpenVINO or OpenVINO GenAI."""
-    dirs = {m: [architecture(m).name, str(hub_dir(m))] for m in MODELS}
+    dirs = {m: [desc(m).name, str(hub_dir(m))] for m in MODELS}
     code = (
         "import json, sys\n"
         "sys.path.insert(0, 'tests/unit')\n"
         "from vlm_hub import media\n"
-        "from src.engine.openvino.architecture import Architecture\n"
+        "from src.engine.openvino.model_desc import ArcModelDesc\n"
         "from src.engine.openvino.postprocess.parser import OutputFormat\n"
         f"for model, (name, path) in json.loads({json.dumps(json.dumps(dirs))}).items():\n"
-        "    description = Architecture[name].description\n"
-        "    pre = Architecture[name].preprocessor(path)\n"
+        "    model = ArcModelDesc.named(name)\n"
+        "    pre = model.preprocessor(path)\n"
         "    messages, images, _, _, _ = media.request('image')\n"
         "    pre(messages, images=images)\n"
-        "    OutputFormat(pre.tokenizer, description.vocab, description.parser).parser()\n"
+        "    OutputFormat(pre.tokenizer, model.vocab, model.parser).parser()\n"
         "loaded = {m for m, v in sys.modules.items() if v is not None}\n"
         "bad = sorted(m for m in loaded if m.split('.')[0] in ('transformers', 'torch', 'torchvision', 'openvino', 'openvino_genai'))\n"
         "assert not bad, bad\n"

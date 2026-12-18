@@ -338,7 +338,7 @@ class MuseGlimmerParser(OutputParser):
 
 
 class OutputFormat:
-    """An architecture's output parser class (``ModelDescription.parser``) bound to its ``Vocab``; ``parser`` makes
+    """An architecture's output parser class (``ArcModelDesc.parser``) bound to its ``Vocab``; ``parser`` makes
     one per request."""
 
     def __init__(self, tokenizer: Tokenizer, vocab: Type[Vocab], parser: Type[OutputParser]):

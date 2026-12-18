@@ -15,7 +15,7 @@ Usage::
     uv run python tests/tiny_vlm/build_fixtures.py Qwen3VLForConditionalGeneration Gemma4ForConditionalGeneration-31B
 
 A fixture is named after the transformers class of its checkpoint (``config.json`` ``architectures``), which is the
-``Architecture`` OpenArc must identify its export as; further releases of one architecture whose graphs differ get a
+``ArcModelDesc`` member its export must load and validate under; further releases of one model whose graphs differ get a
 ``-<variant>`` suffix (Gemma 4 31B and MoE: no audio, ``token_type_ids``, empty per-layer inputs).
 
 Output: ``$OPENARC_TINY_VLM_DIR`` (default ``~/.cache/openarc/tiny_vlm``)::
@@ -55,8 +55,8 @@ class TinyModel:
     trust_remote_code: bool = False
 
     @property
-    def architecture(self) -> str:
-        """The ``Architecture`` member the export must be identified as."""
+    def desc_name(self) -> str:
+        """The ``ArcModelDesc`` member the export loads as."""
         return self.name.split("-")[0]
 
 

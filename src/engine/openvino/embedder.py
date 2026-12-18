@@ -1,14 +1,14 @@
 """From a ``PreparedPrompt`` to paged language-model steps, on the device.
 
-``PromptEmbedder`` owns the text-embedding IR, the architecture's vision encoder (``architecture.Vision``) and one
+``PromptEmbedder`` owns the text-embedding IR, the model's vision encoder (``model_desc.Vision``) and one
 ``Source`` per language-model input the export takes beyond ``inputs_embeds`` and ``position_ids``
-(``architecture.LMInput``, registered in ``SOURCES``). A step's inputs are:
+(``model_desc.LMInput``, registered in ``SOURCES``). A step's inputs are:
 
 * ``inputs_embeds``: token embeddings of ``prepared.lookup_ids`` with each vision job's rows written to its targets;
 * ``position_ids``: ``prepared.position_ids``, continued by ``prepared.decode_positions`` while decoding;
 * what each source gives for the prompt and for every generated token.
 
-Which sources run is decided once, at load, from the inputs ``architecture.detect`` found on the language model.
+Which sources run is decided once, at load, from the inputs ``ArcModelDesc.validate`` read off the language model.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Tuple
 import numpy as np
 import openvino as ov
 
-from src.engine.openvino.architecture import Architecture, LMInput
+from src.engine.openvino.model_desc import ArcModelDesc, LMInput
 from src.engine.openvino.encoders import Encoder, EncoderOutput, load_encoder
 from src.engine.openvino.errors import VisionInputError
 from src.engine.openvino.ir import IRModel, ir_path
@@ -235,13 +235,13 @@ class EmbeddedPrompt:
 
 class PromptEmbedder:
     """:param inputs: The language model's inputs besides ``inputs_embeds`` / ``position_ids`` (``LMInput`` values,
-        as ``architecture.detect`` read them off the graph); each gets its ``SOURCES`` entry."""
+        as ``ArcModelDesc.validate`` read them off the graph); each gets its ``SOURCES`` entry."""
 
     def __init__(
         self,
         model_dir: str | Path,
         core: ov.Core,
-        architecture: Architecture,
+        desc: ArcModelDesc,
         inputs: Iterable[str] = (),
         device: str = "CPU",
         properties: Optional[Mapping[str, Any]] = None,
@@ -251,10 +251,10 @@ class PromptEmbedder:
         self.device = device
         self.properties = dict(properties or {})
         self.config = read_json(self.model_dir / "config.json")
-        self.architecture = architecture
+        self.desc = desc
         self.text_embeddings = self.compile("text_embeddings")
         self.hidden_size = int(self.text_embeddings.output_shape(self.text_embeddings.output_names[0])[-1].get_length())
-        self.encoder: Encoder = load_encoder(architecture.description.vision, self.model_dir, core, device, self.properties, self.hidden_size)
+        self.encoder: Encoder = load_encoder(desc.vision, self.model_dir, core, device, self.properties, self.hidden_size)
         self.inputs = frozenset(LMInput(name) for name in inputs)
         self.sources: List[Source] = [cls(self) for cls in dict.fromkeys(SOURCES[i] for i in sorted(self.inputs))]
         filled = {i for source in self.sources for i in source.inputs}

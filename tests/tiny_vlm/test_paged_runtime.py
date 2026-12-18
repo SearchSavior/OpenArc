@@ -33,7 +33,7 @@ import pytest
 from build_fixtures import TINY_MODELS, fixtures_dir
 from media import request
 
-from src.engine.openvino.architecture import Architecture, LMHead, UnsupportedModelError
+from src.engine.openvino.model_desc import ArcModelDesc, LMHead, UnsupportedModelError
 from src.engine.openvino.ir import ir_path
 from src.engine.openvino.errors import ContextLengthError
 from src.engine.openvino.kv_cache import GIB, CacheMemoryError, DeviceMemory, derive_max_model_len
@@ -182,12 +182,12 @@ def _read(model: str) -> ov.Model:
     return _core().read_model(ir_path(_ov_dir(model), "language"))
 
 
-def _architecture(model: str) -> Architecture:
-    return Architecture[TINY_MODELS[model].architecture]
+def _desc(model: str) -> ArcModelDesc:
+    return ArcModelDesc.named(TINY_MODELS[model].desc_name)
 
 
 def _paged(model: str) -> ov.Model:
-    return prepare_model_for_paged_attention(_read(model), _architecture(model).description.lm_head)
+    return prepare_model_for_paged_attention(_read(model), _desc(model).lm_head)
 
 
 @lru_cache(maxsize=None)
@@ -203,7 +203,7 @@ def _lm(model: str, kv: str = "f32", max_model_len: int | None = None, memory: D
     """A freshly compiled paged language model (each owns its cache)."""
     properties = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": kv}
     return PagedLanguageModel(
-        _read(model), _core(), _architecture(model), "CPU", properties, max_model_len=max_model_len or _max_len(model), fit_to_memory=fit, memory=lambda: memory
+        _read(model), _core(), _desc(model), "CPU", properties, max_model_len=max_model_len or _max_len(model), fit_to_memory=fit, memory=lambda: memory
     )
 
 
@@ -213,7 +213,7 @@ _PIPELINES: dict = {}
 def _pipe(model: str) -> VLMPipeline:
     """The embedder side of a fixture (and a language model reserved for ``MAX_LEN``), shared across tests."""
     if model not in _PIPELINES:
-        _PIPELINES[model] = VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=_max_len(model), core=_core())
+        _PIPELINES[model] = VLMPipeline(_ov_dir(model), _desc(model), "CPU", F32, max_model_len=_max_len(model), core=_core())
     return _PIPELINES[model]
 
 
@@ -278,7 +278,7 @@ def test_every_fixture_has_expectations():
     for table in (PAGED_OPS, CACHES, KV_BLOCK_BYTES, EXTRA_INPUTS, POSITION_SHAPE):
         assert set(table) == set(MODELS)
     assert set(LA_ROW_BYTES) == set(HYBRID)
-    assert {m for m in MODELS if _architecture(m).description.states.required & {"conv", "ssm"}} == set(HYBRID)
+    assert {m for m in MODELS if _desc(m).states.required & {"conv", "ssm"}} == set(HYBRID)
 
 def test_the_export_is_stateful(model):
     """The optimum-intel IR holds its caches in ReadValue / Assign pairs; that is what the transformation removes."""
@@ -338,10 +338,10 @@ def test_cache_inputs_are_dynamic_until_compiled(model):
             assert port.get_partial_shape()[0].is_dynamic
 
 
-def test_the_description_names_the_lm_head(model):
-    """The LM head is found by the path its description gives from ``logits``; the other paths do not match."""
+def test_the_definition_names_the_lm_head(model):
+    """The LM head is found by the path its definition gives from ``logits``; the other paths do not match."""
     ir = _read(model)
-    head = _architecture(model).description.lm_head
+    head = _desc(model).lm_head
     assert head.find(ir.output("logits")).get_type_name() == "MatMul"
     for other in LMHead:
         if other is not head:
@@ -351,7 +351,7 @@ def test_the_description_names_the_lm_head(model):
 
 def test_sampled_token_gather_feeds_the_lm_head(model):
     ir = _read(model)
-    head = _architecture(model).description.lm_head
+    head = _desc(model).lm_head
     prepare_model_for_paged_attention(ir, head)
     (param,) = [p for p in ir.get_parameters() if "sampled_tokens_indices" in p.output(0).get_names()]
     assert param.get_element_type() == ov.Type.i64
@@ -369,7 +369,7 @@ def test_extra_inputs_are_what_the_embedder_fills(model):
     assert lm.step_inputs == {"position_ids", *EXTRA_INPUTS[model]}
     shape = lm._ports["position_ids"].get_partial_shape()
     assert [d.get_length() if d.is_static else -1 for d in shape] == POSITION_SHAPE[model]
-    assert POSITION_SHAPE[model] == ([-1] if lm.architecture.description.position_rows == 0 else [lm.architecture.description.position_rows, -1])
+    assert POSITION_SHAPE[model] == ([-1] if lm.desc.position_rows == 0 else [lm.desc.position_rows, -1])
     assert bool(lm._la_groups) == (model in HYBRID)
     if model in HYBRID:
         assert [g.prefix for g in lm._la_groups] == ["la."]
@@ -455,7 +455,7 @@ def test_auto_reserves_what_fits(model):
 def test_the_default_probe_measures_free_host_memory(model):
     """Without a test probe, a reservation larger than the machine fails the load with an estimate."""
     with pytest.raises(CacheMemoryError, match="estimated maximum model length"):
-        PagedLanguageModel(_read(model), _core(), _architecture(model), "CPU", F32, max_model_len=2**40)
+        PagedLanguageModel(_read(model), _core(), _desc(model), "CPU", F32, max_model_len=2**40)
 
 
 def test_requests_never_allocate(model):
@@ -629,18 +629,18 @@ def test_forward_refuses_inputs_the_model_does_not_take(model):
         lm.forward(PagedStep(step.inputs_embeds, {**step.inputs, "not_an_input": np.zeros(4)}), past_len=0)
 
 
-def test_a_language_model_is_refused_under_another_description(model):
+def test_a_language_model_is_refused_under_another_definition(model):
     """Inputs and cache states are checked before the transformation: only Qwen3-VL takes deepstack embeddings."""
     if model == QWEN3_VL:
-        pytest.skip("its own description")
+        pytest.skip("its own definition")
     with pytest.raises(UnsupportedModelError, match="Qwen3VLForConditionalGeneration"):
-        PagedLanguageModel(_read(model), _core(), Architecture.Qwen3VLForConditionalGeneration, "CPU", F32, memory=lambda: PLENTY)
+        PagedLanguageModel(_read(model), _core(), ArcModelDesc.Qwen3VLForConditionalGeneration, "CPU", F32, memory=lambda: PLENTY)
 
 
 def test_position_rows_are_checked_after_compiling():
     """Qwen3.5 and MiniCPM-V 4.7 take the same inputs and states; their M-RoPE rows (4 and 3) tell them apart."""
     with pytest.raises(UnsupportedModelError, match=r"position_ids .*\[3, -1\]"):
-        PagedLanguageModel(_read(QWEN3_5), _core(), Architecture.MiniCPMV4_7ForConditionalGeneration, "CPU", F32, memory=lambda: PLENTY)
+        PagedLanguageModel(_read(QWEN3_5), _core(), ArcModelDesc.MiniCPMV4_7ForConditionalGeneration, "CPU", F32, memory=lambda: PLENTY)
 
 
 def test_release_drops_the_caches(model):
@@ -656,7 +656,7 @@ def _greedy(pipe: VLMPipeline, max_new_tokens: int):
 
 
 def test_the_default_max_model_len_is_the_models(model):
-    pipe = VLMPipeline(_ov_dir(model), "CPU", F32, core=_core())
+    pipe = VLMPipeline(_ov_dir(model), _desc(model), "CPU", F32, core=_core())
     try:
         assert pipe.max_model_len == pipe.model_max_len == _model_max_len(model)
         assert pipe.language_model.num_blocks == math.ceil(_model_max_len(model) / CPU_BLOCK_SIZE)
@@ -667,13 +667,13 @@ def test_the_default_max_model_len_is_the_models(model):
 def test_max_model_len_past_the_models_is_refused(model, monkeypatch):
     monkeypatch.delenv("OPENARC_ALLOW_LONG_MAX_MODEL_LEN", raising=False)
     with pytest.raises(ValueError, match="greater than the model's maximum length"):
-        VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=_model_max_len(model) + 1, core=_core())
+        VLMPipeline(_ov_dir(model), _desc(model), "CPU", F32, max_model_len=_model_max_len(model) + 1, core=_core())
 
 
 def test_unset_max_tokens_generates_to_max_model_len(model):
     """vLLM: without max_new_tokens a request may use everything the prompt leaves."""
     prompt = len(_prepared(model, "text").input_ids)
-    pipe = VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=prompt + 3, core=_core())
+    pipe = VLMPipeline(_ov_dir(model), _desc(model), "CPU", F32, max_model_len=prompt + 3, core=_core())
     try:
         config = _greedy(pipe, None)
         assert config.max_new_tokens is None
@@ -687,7 +687,7 @@ def test_unset_max_tokens_generates_to_max_model_len(model):
 
 def test_a_prompt_past_max_model_len_is_refused(model):
     prepared = _prepared(model, "text")
-    pipe = VLMPipeline(_ov_dir(model), "CPU", F32, max_model_len=len(prepared.input_ids), core=_core())
+    pipe = VLMPipeline(_ov_dir(model), _desc(model), "CPU", F32, max_model_len=len(prepared.input_ids), core=_core())
     try:
         with pytest.raises(ContextLengthError, match=rf"Input length \({len(prepared.input_ids)}\) exceeds"):
             pipe.generation_limit(prepared, _greedy(pipe, 1))

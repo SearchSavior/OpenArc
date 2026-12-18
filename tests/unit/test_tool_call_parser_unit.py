@@ -1490,7 +1490,7 @@ def test_infer_invalid(tmp_path) -> None:
 
 
 
-# ---- engine-parsed output (openvino VLM engine) ----
+# ---- engine-parsed output (openvino engine model types) ----
 
 TOOLS = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {}}}}]
 
@@ -1509,7 +1509,7 @@ async def test_engine_parsed_message_is_returned_as_is_without_a_tool_call_parse
             }
 
     monkeypatch.setattr(openai_routes, "_workers", _Workers())
-    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(None, model_type="vlm", engine="openvino"))
+    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(None, model_type="qwen3_5", engine="openvino"))
     request = OpenAIChatCompletionRequest(model="demo-model", messages=[{"role": "user", "content": "hi"}], tools=TOOLS, stream=False)
     response = await openai_routes.openai_chat_completions(request, _DummyRequest())
     choice = response["choices"][0]
@@ -1531,7 +1531,7 @@ async def test_engine_parsed_stream_deltas_pass_through(monkeypatch: pytest.Monk
             return None
 
     monkeypatch.setattr(openai_routes, "_workers", _Workers())
-    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(None, model_type="vlm", engine="openvino"))
+    monkeypatch.setattr(openai_routes, "_registry", _FakeRegistry(None, model_type="qwen3_5", engine="openvino"))
     request = OpenAIChatCompletionRequest(model="demo-model", messages=[{"role": "user", "content": "hi"}], tools=TOOLS, stream=True)
     response = await openai_routes.openai_chat_completions(request, _DummyRequest())
     payloads = [json.loads(p) for p in _extract_sse_payloads([c async for c in response.body_iterator]) if p != "[DONE]"]

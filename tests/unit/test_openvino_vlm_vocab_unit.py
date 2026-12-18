@@ -21,9 +21,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_openvino_vlm_hub_postprocess_unit import ASSISTANT, TOOLS, _turn  # noqa: E402
-from vlm_hub import RELEASED, TINY_MODELS, architecture, architecture_name, output_format, preprocessor, released_dir, released_preprocessor  # noqa: E402
+from vlm_hub import RELEASED, TINY_MODELS, desc, desc_name, output_format, preprocessor, released_dir, released_preprocessor  # noqa: E402
 
-from src.engine.openvino.architecture import Architecture  # noqa: E402
+from src.engine.openvino.model_desc import ArcModelDesc, UnsupportedModelError  # noqa: E402
 from src.engine.openvino.postprocess.parser import Gemma4Parser, OutputFormat  # noqa: E402
 from src.engine.openvino.postprocess.text_stream import TextStream  # noqa: E402
 from src.engine.openvino.text.vocab import Gemma4Vocab, Qwen3VLVocab, Qwen35Vocab, VocabularyError  # noqa: E402
@@ -38,6 +38,7 @@ EXPECTED = {
     "Qwen3_5MoeForConditionalGeneration": "Qwen35Vocab",
     "Qwen4ForConditionalGeneration": "Qwen35Vocab",
     "Qwen4ExpForConditionalGeneration": "Qwen35Vocab",
+    "Qwen4MoeForConditionalGeneration": "Qwen35Vocab",
     "Gemma4ForConditionalGeneration": "Gemma4Vocab",
     "Gemma4UnifiedForConditionalGeneration": "Gemma4Vocab",
     "MuseGlimmerForConditionalGeneration": "MuseGlimmerVocab",
@@ -48,16 +49,16 @@ EXPECTED = {
 
 
 # ================================================================================================ load-time check
-def test_every_architecture_has_an_expected_vocab():
-    assert set(EXPECTED) == {a.name for a in Architecture}
-    assert {architecture(m).name for m in RELEASED} | {architecture(m).name for m in TINY_MODELS} <= set(EXPECTED)
+def test_every_model_has_an_expected_vocab():
+    assert set(EXPECTED) == {m.name for m in ArcModelDesc}
+    assert {desc(m).name for m in RELEASED} | {desc(m).name for m in TINY_MODELS} <= set(EXPECTED)
 
 
 @pytest.mark.parametrize("source,model", SOURCES, ids=[f"{s}-{m}" for s, m in SOURCES])
 def test_checkpoint_matches_its_vocab(source, model):
     pre = released_preprocessor(model) if source == "released" else preprocessor(model)
-    assert pre.vocab.__name__ == EXPECTED[architecture(model).name]
-    assert pre.vocab is architecture(model).description.vocab
+    assert pre.vocab.__name__ == EXPECTED[desc(model).name]
+    assert pre.vocab is desc(model).vocab
     pre.vocab.verify(pre.tokenizer, pre.config)
     for member in pre.vocab:
         assert pre.tokenizer.decode([int(member)], skip_special_tokens=False) == member.text
@@ -80,13 +81,26 @@ def test_config_media_ids_must_agree():
         Qwen3VLVocab.verify(pre.tokenizer, {k: v for k, v in nested.items() if k != "vision_start_token_id"})
 
 
-def test_the_released_checkpoint_of_another_architecture_is_refused():
-    """A checkpoint loaded under an architecture whose vocabulary it does not carry fails at load."""
+def test_a_checkpoint_registered_as_another_model_is_refused():
+    """The registered model must be the one ``config.json`` names (model_type and architectures)."""
+    with pytest.raises(UnsupportedModelError, match="model_type is 'qwen3_5', not 'qwen3_vl'"):
+        ArcModelDesc.Qwen3VLForConditionalGeneration.preprocessor(released_dir("Qwen3_5ForConditionalGeneration"))
+
+
+def test_a_checkpoint_whose_token_ids_differ_is_refused(tmp_path):
+    """A config.json that names the model is not enough: the tokenizer must carry its token ids."""
+    import shutil
+
+    qwen3_5 = released_dir("Qwen3_5ForConditionalGeneration")
+    for path in qwen3_5.iterdir():
+        shutil.copy(path, tmp_path / path.name)
+    vl = json.loads((released_dir(QWEN3_VL) / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**json.loads((qwen3_5 / "config.json").read_text()), "model_type": vl["model_type"], "architectures": vl["architectures"]}))
     with pytest.raises(VocabularyError, match="Qwen3VLVocab"):
-        Architecture.Qwen3VLForConditionalGeneration.preprocessor(released_dir("Qwen3_5ForConditionalGeneration"))
+        ArcModelDesc.Qwen3VLForConditionalGeneration.preprocessor(tmp_path)
 
 
-@pytest.mark.parametrize("vocab", sorted({a.description.vocab for a in Architecture}, key=lambda v: v.__name__))
+@pytest.mark.parametrize("vocab", sorted({m.vocab for m in ArcModelDesc}, key=lambda v: v.__name__))
 def test_vocab_ids_and_names_are_unique(vocab):
     assert len({int(m) for m in vocab}) == len(vocab.__members__), "an alias would hide a member"
     assert vocab.of(-1) is None and vocab.get("NOT_A_MEMBER") is None
@@ -129,8 +143,8 @@ def test_boundary_ids_are_never_decoded(model):
     prompt, generated, stopped = _turn(model, ASSISTANT)
     assert set(generated) & boundaries, "the template wrote no boundary"
     spy = DecodeSpy(pre.tokenizer)
-    description = architecture(model).description
-    parser = OutputFormat(spy, description.vocab, description.parser).parser(TOOLS if "tools" in pre.template.variables else None, prompt)
+    model_desc = desc(model)
+    parser = OutputFormat(spy, model_desc.vocab, model_desc.parser).parser(TOOLS if "tools" in pre.template.variables else None, prompt)
     for token in generated:
         parser.feed([token])
     parser.finish(stopped=stopped)
@@ -168,14 +182,14 @@ def test_format_stops_are_the_vendors(model):
     release ships one: Qwen3.5-0.8B and MiniCPM-o 2.6 do not, and stop on the format's ids alone)."""
     pre = released_preprocessor(model)
     stops = output_format(pre).stop_token_ids
-    assert stops == set(pre.vocab.ids(("TURN_END",) + (("TOOL_RESPONSE_OPEN",) if architecture(model).description.parser is Gemma4Parser else ())))
+    assert stops == set(pre.vocab.ids(("TURN_END",) + (("TOOL_RESPONSE_OPEN",) if desc(model).parser is Gemma4Parser else ())))
     path = released_dir(model) / "generation_config.json"
     if path.exists():
         eos = json.loads(path.read_text())["eos_token_id"]
         assert stops <= set(eos if isinstance(eos, list) else [eos])
 
 
-@pytest.mark.parametrize("model", [m for m in MODELS if architecture_name(m).startswith(("Gemma4", "MuseGlimmer"))])
+@pytest.mark.parametrize("model", [m for m in MODELS if desc_name(m).startswith(("Gemma4", "MuseGlimmer"))])
 def test_tool_call_turns_end_on_a_format_stop(model):
     """Gemma 4 hands the turn to the tool with ``<|tool_response>``, Muse Glimmer ends it with ``<|eot|>``: the
     parser never sees either (they are stops), and the call before it is read."""

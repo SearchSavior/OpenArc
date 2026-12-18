@@ -60,8 +60,8 @@ CASES: List[Tuple[str, str, Tuple[int, int], int]] = (
 )
 
 
-def architecture_name(name: str) -> str:
-    """The ``Architecture`` member a tiny export or released checkpoint is keyed by (``<class name>[-<tag>]``)."""
+def desc_name(name: str) -> str:
+    """The ``ArcModelDesc`` member a tiny export or released checkpoint is keyed by (``<class name>[-<tag>]``)."""
     return name.split("-")[0]
 
 
@@ -82,7 +82,7 @@ class Released(NamedTuple):
     tokenizer_subfolder: Optional[str] = None
 
 
-#: One released checkpoint per supported architecture (and per size where the language model differs), keyed like
+#: One released checkpoint per model the engine defines (and per size where the language model differs), keyed like
 #: ``TINY_MODELS``. Dense Qwen4 has no first-party release: Qwen4 ships only as the MoE 35B-A3B.
 RELEASED: Dict[str, Released] = {
     "Qwen3VLForConditionalGeneration": Released("Qwen/Qwen3-VL-2B-Instruct", "89644892e4d85e24eaac8bacfd4f463576704203"),
@@ -156,28 +156,28 @@ def released_dir(name: str) -> Path:
     return _files_dir(f"released-{name}", model.repo_id, model.revision, model.tokenizer_subfolder)
 
 
-def architecture(name: str):
-    from src.engine.openvino.architecture import Architecture
+def desc(name: str):
+    """The ``ArcModelDesc`` of a tiny export or released checkpoint."""
+    from src.engine.openvino.model_desc import ArcModelDesc
 
-    return Architecture[architecture_name(name)]
+    return ArcModelDesc.named(desc_name(name))
 
 
 @lru_cache(maxsize=None)
 def preprocessor(name: str):
-    return architecture(name).preprocessor(hub_dir(name))
+    return desc(name).preprocessor(hub_dir(name))
 
 
 @lru_cache(maxsize=None)
 def released_preprocessor(name: str):
-    return architecture(name).preprocessor(released_dir(name))
+    return desc(name).preprocessor(released_dir(name))
 
 
 def output_format(pre):
-    """The output format of a preprocessor's architecture, on its tokenizer."""
+    """The output format of a preprocessor's model, on its tokenizer."""
     from src.engine.openvino.postprocess.parser import OutputFormat
 
-    description = pre.architecture.description
-    return OutputFormat(pre.tokenizer, description.vocab, description.parser)
+    return OutputFormat(pre.tokenizer, pre.desc.vocab, pre.desc.parser)
 
 
 def request(name: str, mode: str, image_size=(96, 128), frames: int = 4) -> Tuple[List[Dict[str, Any]], list, list]:

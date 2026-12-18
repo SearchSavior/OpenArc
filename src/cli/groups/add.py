@@ -20,6 +20,8 @@ from ..modules.config_options import (
     resolve_config_values,
 )
 from ..utils import validate_model_path, resolve_tool_call_parser
+from src.engine.openvino.model_type import ArcModelType, is_arc_model_type
+from src.server.schemas.registration import ModelType
 
 
 class MaxModelLenType(click.ParamType):
@@ -88,13 +90,11 @@ class ContextWindowType(click.ParamType):
     required=True,
     help='Engine used to load the model (ovgenai, openvino, optimum)')
 @click.option('--model-type', '--mt',
-    type=click.Choice([
-        'llm', 'vlm', 'whisper', 'qwen3_asr', 'kokoro',
-        'qwen3_tts_custom_voice', 'qwen3_tts_voice_design', 'qwen3_tts_voice_clone',
-        'emb', 'rerank', 'diffusion',
-    ]),
+    type=click.Choice([t.value for t in ModelType]),
     required=True,
-    help='Model type (llm, vlm, whisper, qwen3_asr, kokoro, qwen3_tts_custom_voice, qwen3_tts_voice_design, qwen3_tts_voice_clone, emb, rerank, diffusion)')
+    help='Model type: llm, vlm, whisper, qwen3_asr, kokoro, qwen3_tts_custom_voice, qwen3_tts_voice_design, '
+    'qwen3_tts_voice_clone, emb, rerank, diffusion; with --engine openvino, the model\'s config.json model_type ('
+    + ', '.join(t.value for t in ArcModelType) + ').')
 @click.option('--device', '--d',
     required=True,
     help='Device(s) to load the model on.')
@@ -184,7 +184,7 @@ def add(ctx, model_path, model_name, engine, model_type, device, runtime_config,
     # An explicit CACHE_DIR in --runtime-config wins. Resolved to an absolute
     # path here because runtime_config values are passed to OpenVINO verbatim,
     # unlike model_path they are not resolved against the config file.
-    if model_type in ("llm", "vlm"):
+    if model_type in ("llm", "vlm") or is_arc_model_type(model_type):
         parsed_runtime_config.setdefault(
             "CACHE_DIR", str((Path(model_path) / "model_cache").resolve())
         )

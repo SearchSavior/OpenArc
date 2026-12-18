@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import pytest
 
-from src.engine.openvino.architecture import Architecture, LMInput, UnsupportedModelError
+from src.engine.openvino.model_desc import ArcModelDesc, LMInput, UnsupportedModelError
 from src.engine.openvino.embedder import SOURCES, PromptEmbedder
 from src.engine.openvino.encoders import ENCODERS, Encoder, EncoderOutput
 from src.engine.openvino.errors import VisionInputError
@@ -272,19 +272,18 @@ def test_ir_inputs_are_fitted_to_the_port_rank(tmp_path):
         ir()
 
 
-# ------------------------------------------------------------------------------------------------ architectures
-def test_every_architecture_is_fully_described():
-    """Each description names classes the runtime has: a preprocessor of its own, an encoder for its vision
+# ------------------------------------------------------------------------------------------------ model definitions
+def test_every_model_is_fully_defined():
+    """Each definition names classes the runtime has: a preprocessor of its own, an encoder for its vision
     dataflow, an output parser, a source for every language-model input it may take."""
-    for architecture in Architecture:
-        description = architecture.description
-        assert issubclass(description.preprocessor, Preprocessor), architecture.name
-        assert issubclass(description.parser, OutputParser), architecture.name
-        assert description.vision in ENCODERS, architecture.name
-        assert set(description.lm_inputs.required | description.lm_inputs.optional) <= set(SOURCES), architecture.name
-        assert Architecture.named(architecture.name) is architecture
-    with pytest.raises(UnsupportedModelError, match="LlavaForConditionalGeneration is not a supported architecture"):
-        Architecture.named("LlavaForConditionalGeneration")
+    for model in ArcModelDesc:
+        assert issubclass(model.preprocessor_class, Preprocessor), model.name
+        assert issubclass(model.parser, OutputParser), model.name
+        assert model.vision in ENCODERS, model.name
+        assert set(model.lm_inputs.required | model.lm_inputs.optional) <= set(SOURCES), model.name
+        assert ArcModelDesc.named(model.name) is model
+    with pytest.raises(UnsupportedModelError, match="LlavaForConditionalGeneration is not a model the openvino engine defines"):
+        ArcModelDesc.named("LlavaForConditionalGeneration")
 
 
 # ------------------------------------------------------------------------------------------------ streaming

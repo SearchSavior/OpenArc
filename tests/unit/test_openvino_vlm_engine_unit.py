@@ -14,6 +14,7 @@ import src.server.worker_registry as worker_module
 from src.engine.openvino import engine as engine_module
 from src.engine.openvino.engine import OV_VLM, parse_messages
 from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.model_desc import ArcModelDesc, UnsupportedModelError
 from src.engine.openvino.pipeline import GenerationResult, PerfMetrics
 from src.engine.openvino.postprocess.parser import HermesParser, OutputFormat
 from src.engine.openvino.text.vocab import Vocab
@@ -115,7 +116,6 @@ class StubPipeline:
         self.gate = threading.Event() if gate else None
         self.seen = {}
         self.tokenizer = _tokenizer()
-        self.architecture = SimpleNamespace(name="StubForConditionalGeneration", description=SimpleNamespace(vocab=StubVocab, parser=HermesParser))
 
     def prepare(self, messages, images=(), videos=(), tools=None, **kwargs):
         self.seen["prepare"] = (messages, list(images), list(videos), tools, kwargs)
@@ -166,7 +166,7 @@ class StubPipeline:
 
 
 def _engine(tokens=(1, 2, 3), fail=None, finish="length", gate=False, max_model_len=64):
-    load = ModelLoadConfig(model_path="/x", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="CPU")
+    load = ModelLoadConfig(model_path="/x", model_name="m", model_type=ModelType.QWEN3_VL, engine=EngineType.OPENVINO, device="CPU")
     engine = OV_VLM(load)
     engine.pipeline = StubPipeline(list(tokens), fail, finish, gate, max_model_len)
     engine.output_format = OutputFormat(engine.pipeline.tokenizer, StubVocab, HermesParser)
@@ -269,7 +269,8 @@ def test_unload_releases_pipeline():
 
 # ------------------------------------------------------------------------------------------- server wiring
 def test_openvino_vlm_route_is_registered():
-    assert MODEL_CLASS_REGISTRY[(EngineType.OPENVINO, ModelType.VLM)] == "src.engine.openvino.engine.OV_VLM"
+    assert MODEL_CLASS_REGISTRY[(EngineType.OPENVINO, ModelType.GEMMA4)] == "src.engine.openvino.engine.OV_VLM"
+    assert (EngineType.OPENVINO, ModelType.VLM) not in MODEL_CLASS_REGISTRY  # the openvino engine registers by model
     assert MODEL_CLASS_REGISTRY[(EngineType.OV_GENAI, ModelType.VLM)] == "src.engine.ov_genai.vlm.OVGenAI_VLM"
 
 
@@ -300,21 +301,20 @@ def test_runtime_failure_still_marks_inference_error():
     assert isinstance(done.error, RuntimeError) and done.request_error is None
 
 
-def _load(monkeypatch, scheduler_config=None, **fields):
+def _load(monkeypatch, scheduler_config=None, model_type=ModelType.GEMMA4, **fields):
     created = {}
 
     class FakePipeline:
         max_model_len = 1234
-        architecture = SimpleNamespace(name="StubForConditionalGeneration", description=SimpleNamespace(vocab="vocab", parser="parser"))
 
-        def __init__(self, path, device, properties, prefill_chunk=None, max_model_len=None):
-            created.update(path=path, device=device, properties=properties, prefill_chunk=prefill_chunk, max_model_len=max_model_len)
+        def __init__(self, path, desc, device, properties, prefill_chunk=None, max_model_len=None):
+            created.update(path=path, desc=desc, device=device, properties=properties, prefill_chunk=prefill_chunk, max_model_len=max_model_len)
             self.tokenizer = "tok"
 
     monkeypatch.setattr(engine_module, "VLMPipeline", FakePipeline)
     monkeypatch.setattr(engine_module, "OutputFormat", lambda tokenizer, vocab, parser: ("format", tokenizer, vocab, parser))
     load = ModelLoadConfig(
-        model_path="/m", model_name="m", model_type=ModelType.VLM, engine=EngineType.OPENVINO, device="GPU",
+        model_path="/m", model_name="m", model_type=model_type, engine=EngineType.OPENVINO, device="GPU",
         runtime_config={"KV_CACHE_PRECISION": "u8"}, cache_dir="/cache", scheduler_config=scheduler_config, **fields,
     )
     engine = OV_VLM(load)
@@ -324,11 +324,22 @@ def _load(monkeypatch, scheduler_config=None, **fields):
 
 def test_load_model_maps_settings(monkeypatch):
     engine, created = _load(monkeypatch, {"max_num_batched_tokens": 256}, max_model_len="32k")
+    gemma = ArcModelDesc.Gemma4ForConditionalGeneration
     assert created == {
-        "path": "/m", "device": "GPU", "properties": {"KV_CACHE_PRECISION": "u8", "CACHE_DIR": "/cache"},
+        "path": "/m", "desc": gemma, "device": "GPU", "properties": {"KV_CACHE_PRECISION": "u8", "CACHE_DIR": "/cache"},
         "prefill_chunk": 256, "max_model_len": "32k",
     }
-    assert engine.output_format == ("format", "tok", "vocab", "parser")
+    assert engine.output_format == ("format", "tok", gemma.vocab, gemma.parser)
+
+
+def test_the_registered_model_type_selects_the_definition(monkeypatch):
+    engine, created = _load(monkeypatch, model_type=ModelType.QWEN4_MOE)
+    assert created["desc"] is ArcModelDesc.Qwen4MoeForConditionalGeneration
+
+
+def test_a_model_type_the_engine_does_not_define_fails_the_load(monkeypatch):
+    with pytest.raises(UnsupportedModelError, match="'vlm' is not a model type the openvino engine defines"):
+        _load(monkeypatch, model_type=ModelType.VLM)
 
 
 @pytest.mark.parametrize("value", [None, 4096, "32k", "auto", -1])

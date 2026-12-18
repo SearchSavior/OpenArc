@@ -32,7 +32,7 @@ from src.server.schemas.modeling.contract_optimum_emb import PreTrainedTokenizer
 from src.server.schemas.modeling.contract_optimum_rerank import RerankerConfig
 from src.server.schemas.modeling.contract_ovgenai_diffusion import OVGenAI_DiffusionGenConfig
 from src.server.model_registry import ModelRecord, ModelRegistry
-from src.server.schemas.registration import ModelType
+from src.server.schemas.registration import ModelType, is_vision_language
 
 logger = logging.getLogger(__name__)
 
@@ -723,7 +723,7 @@ class WorkerRegistry:
                     task = asyncio.create_task(QueueWorker.queue_worker_llm(record.model_name, q, instance, self._model_registry))
                     self._model_tasks_llm[record.model_name] = task
 
-            elif mt == ModelType.VLM and isinstance(instance, (OVGenAI_VLM, OV_VLM)):
+            elif is_vision_language(mt) and isinstance(instance, (OVGenAI_VLM, OV_VLM)):
                 if record.model_name not in self._model_queues_vlm:
                     q: asyncio.Queue = asyncio.Queue()
                     self._model_queues_vlm[record.model_name] = q

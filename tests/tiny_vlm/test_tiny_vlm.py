@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -29,7 +30,7 @@ import pytest
 from build_fixtures import TINY_MODELS, fixtures_dir
 from media import request
 
-from src.engine.openvino.architecture import Architecture
+from src.engine.openvino.model_desc import ArcModelDesc, UnsupportedModelError
 from src.engine.openvino.pipeline import VLMPipeline
 from src.engine.openvino.preprocess.media import Video
 
@@ -61,6 +62,10 @@ def _ov_dir(model: str) -> Path:
     return path
 
 
+def _desc(model: str) -> ArcModelDesc:
+    return ArcModelDesc.named(TINY_MODELS[model].desc_name)
+
+
 def _pipeline(model: str, **kwargs) -> VLMPipeline:
     key = (model, tuple(sorted(kwargs.items())))
     if key not in _PIPELINES:
@@ -68,7 +73,7 @@ def _pipeline(model: str, **kwargs) -> VLMPipeline:
         # declare fewer tokens (512) than a sliced-image prompt holds, which torch runs regardless.
         kwargs.setdefault("max_model_len", 4096)
         with mock.patch.dict(os.environ, {"OPENARC_ALLOW_LONG_MAX_MODEL_LEN": "1"}):
-            _PIPELINES[key] = VLMPipeline(_ov_dir(model), "CPU", F32, **kwargs)
+            _PIPELINES[key] = VLMPipeline(_ov_dir(model), _desc(model), "CPU", F32, **kwargs)
     return _PIPELINES[key]
 
 
@@ -157,13 +162,41 @@ def test_parity_with_hf_sliced_image(model, tmp_path):
     _assert_parity(model, "image", tmp_path, image_size=(600, 900))
 
 
+def _another(model: str) -> ArcModelDesc:
+    """A definition whose graphs no tiny export of ``model`` matches."""
+    own = _desc(model)
+    return ArcModelDesc.Gemma4ForConditionalGeneration if own is ArcModelDesc.Qwen3VLForConditionalGeneration else ArcModelDesc.Qwen3VLForConditionalGeneration
+
+
 @pytest.mark.parametrize("model", list(TINY_MODELS))
-def test_export_is_identified_as_its_architecture(model):
-    """The pipeline identifies each export from its graphs as the transformers class of its checkpoint."""
-    pipe = _pipeline(model)
-    assert pipe.architecture is Architecture.named(TINY_MODELS[model].architecture)
+def test_the_checkpoints_model_type_selects_the_definition_its_export_validates_under(model):
+    """config.json's ``model_type`` (what the model is registered as) selects the definition the graphs then pass."""
     hf_config = json.loads((ROOT / "hf" / model / "config.json").read_text())
-    assert Architecture.named(hf_config["architectures"][0]) is pipe.architecture
+    assert ArcModelDesc.of(hf_config["model_type"]) is _desc(model)
+    pipe = _pipeline(model)
+    assert pipe.desc is _desc(model)
+    assert not pipe.desc.differences(pipe.signature)
+
+
+@pytest.mark.parametrize("model", list(TINY_MODELS))
+def test_an_export_registered_as_another_model_is_refused_on_its_config(model):
+    other = _another(model)
+    with pytest.raises(UnsupportedModelError, match=rf"config.json is not a {other.model_type.value} \({other.name}\) checkpoint's: model_type is '{_desc(model).model_type.value}'"):
+        VLMPipeline(_ov_dir(model), other, "CPU", F32)
+
+
+@pytest.mark.parametrize("model", list(TINY_MODELS))
+def test_graphs_that_disagree_with_their_config_are_refused_with_what_they_look_like(model, tmp_path):
+    """An export whose config.json claims another model: the graphs refuse it and name the model they match."""
+    other = _another(model)
+    for path in _ov_dir(model).iterdir():
+        (tmp_path / path.name).symlink_to(path)
+    config = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").unlink()
+    (tmp_path / "config.json").write_text(json.dumps({**config, "model_type": other.model_type.value, "architectures": [other.name]}))
+    own = re.escape(_desc(model).model_type.value)
+    with pytest.raises(UnsupportedModelError, match=rf"This export is not {other.model_type.value} \({other.name}\): .*It looks like a .*\b{own}\b"):
+        VLMPipeline(tmp_path, other, "CPU", F32)
 
 
 @pytest.mark.parametrize("model", list(TINY_MODELS))

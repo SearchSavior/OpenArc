@@ -71,27 +71,28 @@ def split_positions(positions: np.ndarray, counts: Sequence[int], what: str) -> 
 
 
 class Preprocessor:
-    """Base class; subclasses implement ``expand`` and ``plan``. ``architecture`` (``architecture.Architecture``)
-    names the checkpoint's token-id enum (``self.vocab``, verified against its tokenizer here) and position layout."""
+    """Base class; subclasses implement ``expand`` and ``plan``. ``desc`` (``model_desc.ArcModelDesc``) is the model
+    the checkpoint must be: its ``config.json`` is checked against it, and it names the token-id enum (``self.vocab``,
+    verified against the tokenizer here) and position layout."""
 
     #: ``vocab`` members whose ids must never appear in a prompt given as raw ids without media.
     media_tokens: ClassVar[Tuple[str, ...]] = ("IMAGE_PAD", "VIDEO_PAD")
 
-    def __init__(self, model_dir: str | Path, architecture: Any, tokenizer: Optional[Tokenizer] = None):
+    def __init__(self, model_dir: str | Path, desc: Any, tokenizer: Optional[Tokenizer] = None):
         self.model_dir = Path(model_dir)
-        self.architecture = architecture
-        description = architecture.description
-        if type(self) is not description.preprocessor:
-            raise TypeError(f"{architecture.name} is preprocessed by {description.preprocessor.__name__}, not {type(self).__name__}")
+        self.desc = desc
+        if type(self) is not desc.preprocessor_class:
+            raise TypeError(f"{desc.name} is preprocessed by {desc.preprocessor_class.__name__}, not {type(self).__name__}")
         self.config: Dict[str, Any] = read_json(self.model_dir / "config.json")
+        desc.check_config(self.config)
         self.text_config: Dict[str, Any] = self.config.get("text_config") or self.config.get("llm_config") or self.config
         self.vision_config: Dict[str, Any] = self.config.get("vision_config") or {}
         self.tokenizer = tokenizer or Tokenizer.from_model_dir(self.model_dir)
         self.processor_config, self.image_config, self.video_config = processor_configs(self.model_dir)
-        self.vocab: Type[Vocab] = description.vocab
+        self.vocab: Type[Vocab] = desc.vocab
         self.vocab.verify(self.tokenizer, self.config)
         #: 0 for 1-D position ids, else the number of rows.
-        self.position_rows: int = description.position_rows
+        self.position_rows: int = desc.position_rows
         self.template = self.load_template()
         self.setup()
 

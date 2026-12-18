@@ -10,7 +10,7 @@ ids a ``config.json`` declares must agree too. The input side also writes the me
 placeholder in the rendered prompt, which the tokenizer then encodes back to the same id.
 
 Shared code reaches members by name (``vocab.get("THINK_OPEN")``); an architecture without that token simply has
-no such member. Each ``architecture.Architecture`` names its enum.
+no such member. Each ``model_desc.ArcModelDesc`` member names its enum.
 """
 
 from __future__ import annotations

@@ -7,7 +7,8 @@ There are a few different blocks in a models config that accept different parame
 
 ### load_config
 - engine: ovgenai, openvino, optimum
-- model_type: llm, vlm, whisper, kokoro, emb, rerank, qwen3_tts_*, diffusion
+- model_type: llm, vlm, whisper, kokoro, emb, rerank, qwen3_tts_*, diffusion; with `--engine openvino`, the
+  checkpoint's own `config.json` `model_type` (see [the table below](#vlm-without-openvino-genai-engine-openvino))
 - device: device for this model
 - tool_call_parser: gemma4, qwen35, hermes
 - max_model_len: openvino VLM engine only; see [max_model_len](#max_model_len)
@@ -114,58 +115,65 @@ openarc add \
 
 #### VLM without OpenVINO GenAI (`--engine openvino`)
 
-`--engine openvino --model-type vlm` loads a vision-language model on OpenArc's own runtime instead of
-`openvino_genai.VLMPipeline`. It runs the optimum-intel export directly, and needs neither OpenVINO GenAI nor
+`--engine openvino` loads a vision-language model on OpenArc's own runtime instead of
+`openvino_genai.VLMPipeline`. The model is registered by what it is: `--model-type` is the `model_type` its
+`config.json` declares (`qwen3_5`, `gemma4`, ...), not `vlm`. It runs the optimum-intel export directly, and needs neither OpenVINO GenAI nor
 transformers at runtime:
 
 - **Preprocessing (CPU)** reads only the export's JSON files: `tokenizer.json` through the Hugging Face `tokenizers`
-  library, the chat template through jinja2, and the image / video processor configs. Each architecture expands its
+  library, the chat template through jinja2, and the image / video processor configs. Each model expands its
   media placeholders and computes pixels itself (numpy + PIL). Control tokens written inside message text, such as
   `<tool_call>` or `<|image_pad|>`, are encoded as plain text together with the text around them, as the model saw
   such text in training (this matches Qwen4's reference encoder id for id). Only the tokens the template writes keep
-  their ids; this holds for the architecture's boundary tokens too, such as `<think>` sent to an Instruct model
+  their ids; this holds for the model's boundary tokens too, such as `<think>` sent to an Instruct model
   whose template never writes it.
 - **Inference (device)** runs the vision IRs and a paged-attention language model. The runtime never sees grids, crops or
   placeholder tokens: it runs the encoder jobs it is given and writes their rows into the prompt.
-- **Token ids** are fixed per architecture: each one has an enum of the literal ids OpenArc slices at (media
+- **Token ids** are fixed per model: each one has an enum of the literal ids OpenArc slices at (media
   placeholders, `<think>`, `<tool_call>`, Gemma 4 channels, Muse Glimmer headers, newlines). At load the checkpoint's
   `tokenizer.json` and `config.json` must agree with that enum, or the model is refused.
 - **Output parsing** splits generated token ids into `reasoning_content`, `content` and `tool_calls` by comparing
   them with the enum, before anything is detokenized; the decoded text is never inspected. Only an isolated
   tool-call slice is decoded and read as JSON / XML. A template newline that is its own token next to a boundary is
-  dropped by id; one the vocabulary fuses into a word (Qwen2's `".\n"`) stays in the text. The architecture selects
+  dropped by id; one the vocabulary fuses into a word (Qwen2's `".\n"`) stays in the text. The model selects
   the format, so `--tool-call-parser` is ignored.
   Tool calls are streamed whole, one delta per call, once the call's closing token arrives. A call cut off by
   `max_tokens` comes back as content.
 - Requests carrying `input_ids` are used exactly as given (text only: media need messages).
 
-The architecture is read off the exported graphs at load, not from `config.json`: the set of IR files, the language
-model's inputs, its cache state kinds (KV, conv, gated-delta, QSA index caches), the layout of its `position_ids`,
-the vision encoder's inputs and whether the language model routes experts. An export that matches no supported
-architecture, or an architecture's IRs from another release, is refused with the closest match and what differs.
-Supported architectures (the transformers class each export was made from):
+Each supported model has one OpenArc definition (`ArcModelDesc`), selected by the registered `--model-type`. At load
+the export is checked against it in three steps, and refused with what differs:
 
-| Architecture | Releases | Images | Videos |
-| --- | --- | --- | --- |
-| `Qwen3VLForConditionalGeneration` | Qwen3-VL | yes | yes |
-| `Qwen3_5ForConditionalGeneration`, `Qwen3_5MoeForConditionalGeneration` | Qwen3.5, Qwen3.5 MoE | yes | yes |
-| `Qwen4ForConditionalGeneration`, `Qwen4ExpForConditionalGeneration` (`Qwen4MoeForConditionalGeneration`) | Qwen4, Qwen3.8-Flash-Next, Qwen4 MoE | yes | yes |
-| `Gemma4ForConditionalGeneration` | Gemma 4 E2B / E4B / 31B / 26B-A4B | yes | yes |
-| `Gemma4UnifiedForConditionalGeneration` | Gemma 4 12B | yes | yes |
-| `MuseGlimmerForConditionalGeneration` | Muse Glimmer | yes | yes |
-| `MiniCPMV4_7ForConditionalGeneration` | MiniCPM-V 4.7 | yes | yes |
-| `Lfm3VlForConditionalGeneration`, `Lfm3OmniForConditionalGeneration` | LFM3-VL, LFM3-Omni | yes | yes (Omni: no audio in or out) |
+1. **Config:** `config.json` must declare that `model_type`, and its `architectures` the definition's class.
+2. **Token ids:** `tokenizer.json` and `config.json` must hold the definition's token ids.
+3. **Graphs:** the set of IR files, the language model's inputs, its cache state kinds (KV, conv, gated-delta, QSA
+   index caches), the layout of its `position_ids`, the vision encoder's inputs and whether the language model
+   routes experts must be the definition's. When they are another model's, the error says which.
 
-`Qwen4MoeForConditionalGeneration` is the same architecture as `Qwen4ExpForConditionalGeneration` (transformers
-derives it with other defaults), so both load as the latter. Earlier MiniCPM releases (V 2.6, o 2.6, V 4.5, V 4.6,
-OCR) are not supported.
+| `--model-type` | Class in `config.json` | Releases | Images | Videos |
+| --- | --- | --- | --- | --- |
+| `qwen3_vl` | `Qwen3VLForConditionalGeneration` | Qwen3-VL | yes | yes |
+| `qwen3_5` | `Qwen3_5ForConditionalGeneration` | Qwen3.5 | yes | yes |
+| `qwen3_5_moe` | `Qwen3_5MoeForConditionalGeneration` | Qwen3.5 MoE | yes | yes |
+| `qwen4` | `Qwen4ForConditionalGeneration` | Qwen4 | yes | yes |
+| `qwen4_exp` | `Qwen4ExpForConditionalGeneration` | Qwen3.8-Flash-Next | yes | yes |
+| `qwen4_moe` | `Qwen4MoeForConditionalGeneration` | Qwen4 MoE | yes | yes |
+| `gemma4` | `Gemma4ForConditionalGeneration` | Gemma 4 E2B / E4B / 31B / 26B-A4B | yes | yes |
+| `gemma4_unified` | `Gemma4UnifiedForConditionalGeneration` | Gemma 4 12B | yes | yes |
+| `muse_glimmer` | `MuseGlimmerForConditionalGeneration` | Muse Glimmer | yes | yes |
+| `minicpmv4_7` | `MiniCPMV4_7ForConditionalGeneration` | MiniCPM-V 4.7 | yes | yes |
+| `lfm3_vl` | `Lfm3VlForConditionalGeneration` | LFM3-VL | yes | yes |
+| `lfm3_omni` | `Lfm3OmniForConditionalGeneration` | LFM3-Omni | yes | yes (no audio in or out) |
+
+Qwen4 MoE and Qwen3.8-Flash-Next export the same graphs; only their `config.json` tells them apart. Earlier MiniCPM
+releases (V 2.6, o 2.6, V 4.5, V 4.6, OCR) are not supported.
 
 ```
 openarc add \
   --model-name qwen35-08b-ov \
   --model-path /mnt/models/Qwen3.5-0.8B-int8-asym-ov \
   --engine openvino \
-  --model-type vlm \
+  --model-type qwen3_5 \
   --device GPU
 ```
 
@@ -198,7 +206,7 @@ The model's own limit is usually far more than a desktop GPU holds (262144 token
 
 ```
 openarc add --model-name qwen3-vl-2b --model-path /mnt/models/Qwen3-VL-2B-ov \
-  --engine openvino --model-type vlm --device GPU --max-model-len 32K
+  --engine openvino --model-type qwen3_vl --device GPU --max-model-len 32K
 ```
 
 A video is sent as already-sampled frames:

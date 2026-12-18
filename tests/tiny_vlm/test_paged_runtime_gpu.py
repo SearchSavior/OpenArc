@@ -21,7 +21,7 @@ from test_paged_runtime import (  # the CPU suite's fixtures and expectations
     HYBRID,
     MODELS,
     PREFILL,
-    _architecture,
+    _desc,
     _core,
     _model_max_len,
     _ov_dir,
@@ -49,7 +49,7 @@ def _gpu() -> str:
 
 def _lm(model: str, max_model_len: int = 1024, memory=None, fit: bool = False, **properties) -> PagedLanguageModel:
     return PagedLanguageModel(
-        _read(model), _core(), _architecture(model), _gpu(), properties, max_model_len=min(max_model_len, _model_max_len(model)), fit_to_memory=fit, memory=memory
+        _read(model), _core(), _desc(model), _gpu(), properties, max_model_len=min(max_model_len, _model_max_len(model)), fit_to_memory=fit, memory=memory
     )
 
 
@@ -98,7 +98,7 @@ def test_compiling_and_reserving_use_device_memory(model):
 def test_a_reservation_past_device_memory_fails_with_an_estimate(model):
     probe = gpu_memory(_core(), _gpu())
     with pytest.raises(CacheMemoryError, match="estimated maximum model length"):
-        PagedLanguageModel(_read(model), _core(), _architecture(model), _gpu(), {}, max_model_len=2**40)
+        PagedLanguageModel(_read(model), _core(), _desc(model), _gpu(), {}, max_model_len=2**40)
     assert probe.free_bytes > 0
 
 

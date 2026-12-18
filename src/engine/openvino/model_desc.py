@@ -1,20 +1,23 @@
-"""The architectures OpenArc runs, and how an export is recognised as one of them.
+"""The models OpenArc's openvino engine runs: one ``ArcModelDesc`` definition per model.
 
-Each ``Architecture`` member is named after the transformers class of the checkpoint it covers (``config.json``
-``architectures``) and holds that architecture's ``ModelDescription``:
+Each ``ArcModelDesc`` member is named after the transformers class of the checkpoints it covers (``config.json``
+``architectures``) and defines:
 
+* ``model_type``: the ``ArcModelType`` a model is registered with, equal to its ``config.json`` ``model_type``. It
+  selects the definition; ``check_config`` refuses a ``config.json`` that names another model, and the vocab check
+  (``Vocab.verify``) one whose token ids differ.
 * what its optimum-intel export looks like: the IR files, the language model's extra inputs and cache states, the
-  vision encoder's inputs and whether the language model routes tokens to experts. ``detect`` reads these off the
-  graphs of an export and picks the one description they match; no ``config.json`` field is consulted.
+  vision encoder's inputs and whether the language model routes tokens to experts. ``validate`` reads these off the
+  export's graphs and refuses an export the definition does not admit.
 * the parts that run it: its token-id enum, preprocessor, output parser, vision-encoder dataflow, position layout
   and LM head. The runtime looks each of these up here instead of probing the graph for them.
 
-Descriptions allow what varies between one architecture's releases (Gemma 4 ships with and without audio, with and
-without ``token_type_ids``; Qwen4 with and without its MTP head) as ``optional`` parts, and must not overlap: every
-export matches at most one. A graph that matches none is refused with the closest descriptions' differences.
+A definition allows what varies between one model's releases (Gemma 4 ships with and without audio, with and
+without ``token_type_ids``; Qwen4 with and without its MTP head) as ``optional`` parts.
 
-This module imports neither OpenVINO nor transformers: the hub tests build preprocessors and parsers from it with
-nothing but JSON files. ``read_signature`` takes the OpenVINO objects it inspects.
+Vision-language models are the first the engine defines. This module imports neither OpenVINO nor transformers: the
+hub tests build preprocessors and parsers from it with nothing but JSON files. ``read_signature`` takes the OpenVINO
+objects it inspects.
 """
 
 from __future__ import annotations
@@ -23,7 +26,9 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, AbstractSet, FrozenSet, Iterable, List, Optional, Tuple, Type
+from typing import TYPE_CHECKING, Any, AbstractSet, FrozenSet, Iterable, List, Mapping, Optional, Type
+
+from src.engine.openvino.model_type import ArcModelType
 
 from src.engine.openvino.postprocess.parser import Gemma4Parser, HermesParser, MuseGlimmerParser, OutputParser, QwenXMLParser
 from src.engine.openvino.preprocess.base import Preprocessor
@@ -49,7 +54,7 @@ if TYPE_CHECKING:
 
 
 class UnsupportedModelError(ValueError):
-    """The export matches no ``Architecture`` (or, a description bug, several)."""
+    """The model is not one the engine defines, or its export is not what its definition says."""
 
 
 # ================================================================================================ graph vocabulary
@@ -180,8 +185,12 @@ class Signature:
 
 
 @dataclass(frozen=True)
-class ModelDescription:
-    # ---------------------------------------------------------------- the export (detection and load-time checks)
+class _Definition:
+    """The fields of an ``ArcModelDesc`` member (reached on the member itself)."""
+
+    #: The registration ``model_type``: ``config.json`` ``model_type`` of the model's checkpoints.
+    model_type: ArcModelType
+    # ---------------------------------------------------------------- the export (load-time checks)
     #: ``openvino_<name>_model.xml`` files.
     irs: Parts
     #: Language-model inputs besides ``COMMON_LM_INPUTS`` (``LMInput`` values).
@@ -194,7 +203,7 @@ class ModelDescription:
     router: Optional[bool]
     # ---------------------------------------------------------------- the parts that run it
     vocab: Type[Vocab]
-    preprocessor: Type[Preprocessor]
+    preprocessor_class: Type[Preprocessor]
     parser: Type[OutputParser]
     vision: Vision
     #: 0: positions are [T]; n: [n, T] (M-RoPE). The stateful export takes them in this layout (with a batch axis).
@@ -206,7 +215,7 @@ class ModelDescription:
     unused_irs: FrozenSet[str] = field(default=frozenset(), compare=False)
 
     def differences(self, signature: Signature) -> List[str]:
-        """Why ``signature`` is not this description (empty when it matches)."""
+        """Why ``signature`` is not this definition's export (empty when it is)."""
         out = []
         for what, spec, found in (
             ("IRs", self.irs, signature.irs),
@@ -242,20 +251,18 @@ QWEN3_5 = dict(
     states=parts(*_HYBRID),
     vision_inputs=_QWEN_VISION,
     vocab=Qwen35Vocab,
-    preprocessor=Qwen3_5Preprocessor,
+    preprocessor_class=Qwen3_5Preprocessor,
     parser=QwenXMLParser,
     vision=Vision.POS_MERGER,
     position_rows=4,
 )
-#: Qwen4-Exp; transformers' ``Qwen4MoeForConditionalGeneration`` is the same model (same graphs, other defaults).
-QWEN4_EXP = ModelDescription(
-    **{
-        **QWEN3_5,
-        "irs": parts(*_QWEN_IRS, "ngram_embeddings", optional=("mtp",)),
-        "lm_inputs": parts(LMInput.NGRAM),
-        "states": parts(*_HYBRID, *_QSA, State.PLE_CONV),
-        "router": None,
-    },
+#: Qwen4-Exp; transformers' ``Qwen4MoeForConditionalGeneration`` derives from it (same graphs, other defaults).
+QWEN4_EXP = dict(
+    QWEN3_5,
+    irs=parts(*_QWEN_IRS, "ngram_embeddings", optional=("mtp",)),
+    lm_inputs=parts(LMInput.NGRAM),
+    states=parts(*_HYBRID, *_QSA, State.PLE_CONV),
+    router=None,
     unused_irs=frozenset({"mtp"}),
 )
 LFM3_VL = dict(
@@ -265,7 +272,7 @@ LFM3_VL = dict(
     vision_inputs=parts("pixel_values"),
     router=None,
     vocab=LFM3Vocab,
-    preprocessor=LFM3VLPreprocessor,
+    preprocessor_class=LFM3VLPreprocessor,
     parser=QwenXMLParser,
     vision=Vision.SINGLE,
     position_rows=0,
@@ -273,72 +280,93 @@ LFM3_VL = dict(
 )
 
 
-class Architecture(Enum):
-    """Supported architectures, named as transformers names their ``ForConditionalGeneration`` class."""
+class ArcModelDesc(Enum):
+    """The models the engine runs, named as transformers names their class. A member's definition fields
+    (``_Definition``) are its attributes: ``ArcModelDesc.Gemma4ForConditionalGeneration.vocab``."""
 
-    Qwen3VLForConditionalGeneration = ModelDescription(
+    Qwen3VLForConditionalGeneration = _Definition(
+        model_type=ArcModelType.QWEN3_VL,
         irs=parts(*_QWEN_IRS),
         lm_inputs=parts(LMInput.DEEPSTACK, LMInput.VISUAL_MASK),
         states=parts(*_KV),
         vision_inputs=_QWEN_VISION,
         router=None,
         vocab=Qwen3VLVocab,
-        preprocessor=QwenVLPreprocessor,
+        preprocessor_class=QwenVLPreprocessor,
         parser=HermesParser,
         vision=Vision.POS_MERGER,
         position_rows=3,
     )
-    Qwen3_5ForConditionalGeneration = ModelDescription(**QWEN3_5, router=False)
-    Qwen3_5MoeForConditionalGeneration = ModelDescription(**QWEN3_5, router=True)
-    Qwen4ForConditionalGeneration = ModelDescription(
+    Qwen3_5ForConditionalGeneration = _Definition(
+        model_type=ArcModelType.QWEN3_5,
+        **QWEN3_5,
+        router=False,
+    )
+    Qwen3_5MoeForConditionalGeneration = _Definition(
+        model_type=ArcModelType.QWEN3_5_MOE,
+        **QWEN3_5,
+        router=True,
+    )
+    Qwen4ForConditionalGeneration = _Definition(
+        model_type=ArcModelType.QWEN4,
         **{**QWEN3_5, "irs": parts(*_QWEN_IRS, optional=("mtp",)), "states": parts(*_HYBRID, *_QSA)},
         router=None,
         unused_irs=frozenset({"mtp"}),
     )
-    Qwen4ExpForConditionalGeneration = QWEN4_EXP
-    Qwen4MoeForConditionalGeneration = QWEN4_EXP
-    Gemma4ForConditionalGeneration = ModelDescription(
+    Qwen4ExpForConditionalGeneration = _Definition(
+        model_type=ArcModelType.QWEN4_EXP,
+        **QWEN4_EXP,
+    )
+    Qwen4MoeForConditionalGeneration = _Definition(
+        model_type=ArcModelType.QWEN4_MOE,
+        **QWEN4_EXP,
+    )
+    Gemma4ForConditionalGeneration = _Definition(
+        model_type=ArcModelType.GEMMA4,
         irs=parts(*_BASE_IRS, "text_embeddings_per_layer", optional=("audio_embeddings",)),
         lm_inputs=parts(LMInput.PER_LAYER, optional=(LMInput.TOKEN_TYPES,)),
         states=parts(*_KV),
         vision_inputs=_GEMMA4_VISION,
         router=None,
         vocab=Gemma4Vocab,
-        preprocessor=Gemma4Preprocessor,
+        preprocessor_class=Gemma4Preprocessor,
         parser=Gemma4Parser,
         vision=Vision.SINGLE,
         position_rows=0,
         lm_head=LMHead.SOFTCAP,
         unused_irs=frozenset({"audio_embeddings"}),
     )
-    Gemma4UnifiedForConditionalGeneration = ModelDescription(
+    Gemma4UnifiedForConditionalGeneration = _Definition(
+        model_type=ArcModelType.GEMMA4_UNIFIED,
         irs=parts(*_BASE_IRS, optional=("audio_embeddings",)),
         lm_inputs=parts(LMInput.TOKEN_TYPES),
         states=parts(*_KV),
         vision_inputs=_GEMMA4_VISION,
         router=None,
         vocab=Gemma4Vocab,
-        preprocessor=Gemma4UnifiedPreprocessor,
+        preprocessor_class=Gemma4UnifiedPreprocessor,
         parser=Gemma4Parser,
         vision=Vision.SINGLE,
         position_rows=0,
         lm_head=LMHead.SOFTCAP,
         unused_irs=frozenset({"audio_embeddings"}),
     )
-    MuseGlimmerForConditionalGeneration = ModelDescription(
+    MuseGlimmerForConditionalGeneration = _Definition(
+        model_type=ArcModelType.MUSE_GLIMMER,
         irs=parts(*_BASE_IRS),
         lm_inputs=parts(),
         states=parts(*_KV),
         vision_inputs=parts("pixel_values", "image_grid_thw"),
         router=None,
         vocab=MuseGlimmerVocab,
-        preprocessor=MuseGlimmerPreprocessor,
+        preprocessor_class=MuseGlimmerPreprocessor,
         parser=MuseGlimmerParser,
         vision=Vision.SINGLE,
         position_rows=0,
         lm_head=LMHead.SCALED_SOFTCAP,
     )
-    MiniCPMV4_7ForConditionalGeneration = ModelDescription(
+    MiniCPMV4_7ForConditionalGeneration = _Definition(
+        model_type=ArcModelType.MINICPMV4_7,
         irs=parts(*_BASE_IRS),
         lm_inputs=parts(),
         states=parts(*_HYBRID),
@@ -347,37 +375,74 @@ class Architecture(Enum):
         vision_inputs=parts("pixel_values", "position_ids", "merge_index", "window_index"),
         router=None,
         vocab=MiniCPMV47Vocab,
-        preprocessor=MiniCPMV4_7Preprocessor,
+        preprocessor_class=MiniCPMV4_7Preprocessor,
         parser=QwenXMLParser,
         vision=Vision.SINGLE,
         position_rows=3,
     )
-    Lfm3VlForConditionalGeneration = ModelDescription(**LFM3_VL)
-    Lfm3OmniForConditionalGeneration = ModelDescription(
+    Lfm3VlForConditionalGeneration = _Definition(
+        model_type=ArcModelType.LFM3_VL,
+        **LFM3_VL,
+    )
+    Lfm3OmniForConditionalGeneration = _Definition(
+        model_type=ArcModelType.LFM3_OMNI,
         **{
             **LFM3_VL,
             "irs": parts(*_BASE_IRS, "audio_decoder", "audio_encoder", "audio_out_embeddings", "depth_decoder"),
             "vocab": LFM3OmniVocab,
-            "preprocessor": LFM3OmniPreprocessor,
+            "preprocessor_class": LFM3OmniPreprocessor,
         },
         unused_irs=frozenset({"audio_decoder", "audio_encoder", "audio_out_embeddings", "depth_decoder"}),
     )
 
-    @property
-    def description(self) -> ModelDescription:
-        return self.value
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self.value, name)
 
     def preprocessor(self, model_dir: str | Path, tokenizer: Optional[Tokenizer] = None) -> Preprocessor:
-        """This architecture's preprocessor over a checkpoint or export directory's JSON and tokenizer files."""
-        return self.value.preprocessor(model_dir, self, tokenizer)
+        """This model's preprocessor over a checkpoint or export directory's JSON and tokenizer files."""
+        return self.preprocessor_class(model_dir, self, tokenizer)
+
+    def check_config(self, config: Mapping[str, Any]) -> None:
+        """Refuse a ``config.json`` that names another model than this one (its ``model_type`` and
+        ``architectures``)."""
+        problems = []
+        model_type = config.get("model_type")
+        if model_type != self.model_type.value:
+            problems.append(f"model_type is {model_type!r}, not {self.model_type.value!r}")
+        architectures = config.get("architectures") or []
+        if self.name not in architectures:
+            problems.append(f"architectures are {architectures}, not [{self.name!r}]")
+        if problems:
+            raise UnsupportedModelError(f"config.json is not a {self.model_type.value} ({self.name}) checkpoint's: " + "; ".join(problems))
+
+    def validate(self, model_dir: str | Path, core: "ov.Core", language: Optional["ov.Model"] = None) -> Signature:
+        """Read the export's graph signature and refuse an export this definition does not admit."""
+        signature = read_signature(model_dir, core, language)
+        differences = self.differences(signature)
+        if differences:
+            others = [m.model_type.value for m in matching(signature)]
+            hint = f" It looks like a {' / '.join(others)} export." if others else ""
+            raise UnsupportedModelError(f"This export is not {self.model_type.value} ({self.name}): {', '.join(differences)}.{hint}")
+        return signature
 
     @classmethod
-    def named(cls, name: str) -> "Architecture":
-        """The member called ``name`` (aliases resolve to their canonical member)."""
+    def of(cls, model_type: Any) -> "ArcModelDesc":
+        """The member registered as ``model_type`` (an ``ArcModelType``, a server ``ModelType`` or its string)."""
+        value = str(getattr(model_type, "value", model_type))
+        for member in cls:
+            if member.model_type.value == value:
+                return member
+        raise UnsupportedModelError(f"{value!r} is not a model type the openvino engine defines; defined: {', '.join(t.value for t in ArcModelType)}")
+
+    @classmethod
+    def named(cls, name: str) -> "ArcModelDesc":
+        """The member called ``name`` (a transformers class name)."""
         try:
             return cls[name]
         except KeyError:
-            raise UnsupportedModelError(f"{name} is not a supported architecture; supported: {', '.join(cls.__members__)}") from None
+            raise UnsupportedModelError(f"{name} is not a model the openvino engine defines; defined: {', '.join(cls.__members__)}") from None
 
 
 # ================================================================================================ detection
@@ -442,41 +507,21 @@ def read_signature(model_dir: str | Path, core: "ov.Core", language: Optional["o
     return Signature(irs, lm_inputs, states, vision_inputs, router, language_position_rows(language))
 
 
-def matching(signature: Signature) -> List[Architecture]:
-    return [a for a in Architecture if a.value.matches(signature)]
-
-
-def identify(signature: Signature) -> Architecture:
-    """The one architecture ``signature`` matches."""
-    found = matching(signature)
-    if len(found) == 1:
-        return found[0]
-    if found:
-        raise UnsupportedModelError(f"The export matches several architectures ({', '.join(a.name for a in found)}): {signature}")
-    ranked: List[Tuple[int, str, List[str]]] = sorted(
-        (len(a.value.differences(signature)), a.name, a.value.differences(signature)) for a in Architecture
-    )
-    closest = "; ".join(f"{name}: {', '.join(diff)}" for _, name, diff in ranked[:3])
-    raise UnsupportedModelError(f"No supported architecture matches this export ({signature}). Closest: {closest}")
-
-
-def detect(model_dir: str | Path, core: "ov.Core", language: Optional["ov.Model"] = None) -> Tuple[Architecture, Signature]:
-    """Identify an export from its graphs: the architecture, and the signature it was read from."""
-    signature = read_signature(model_dir, core, language)
-    return identify(signature), signature
+def matching(signature: Signature) -> List["ArcModelDesc"]:
+    """The members whose definitions admit ``signature`` (to tell a user what an export they mis-registered is)."""
+    return [m for m in ArcModelDesc if m.matches(signature)]
 
 
 __all__ = [
-    "Architecture",
+    "ArcModelDesc",
+    "ArcModelType",
     "LMHead",
     "LMInput",
-    "ModelDescription",
     "Parts",
     "Signature",
     "State",
     "UnsupportedModelError",
     "Vision",
-    "detect",
-    "identify",
+    "matching",
     "read_signature",
 ]

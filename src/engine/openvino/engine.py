@@ -4,12 +4,12 @@ Same surface as ``src.engine.ov_genai.vlm.OVGenAI_VLM`` (``load_model`` / ``gene
 ``generate_stream`` / ``cancel`` / ``unload_model``) so the worker registry treats both alike, but:
 
 * inputs: chat messages are rendered with the model's own chat template and preprocessed on CPU by the
-  architecture's ``Preprocessor`` (no transformers); ``input_ids`` requests are taken as-is;
-* outputs: generated ids are cut into OpenAI buckets by the architecture's ``OutputParser``, on the ids of its
+  model's ``Preprocessor`` (no transformers); ``input_ids`` requests are taken as-is;
+* outputs: generated ids are cut into OpenAI buckets by the model's ``OutputParser``, on the ids of its
   ``Vocab`` enum and before any detokenization; only the text inside a bucket is decoded. Streaming
   yields ``{"chat_delta": [...]}`` items (``reasoning_content`` / ``content`` / ``tool_calls`` deltas); a
   non-streaming request yields ``{"message": {...}, "finish_reason": ...}``. Both end with the metrics dict.
-  ``tool_call_parser`` is not used: the format is known from the architecture.
+  ``tool_call_parser`` is not used: the format is known from the model's ``ArcModelDesc``, which the registered ``model_type`` selects.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 from PIL import Image
 
 from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.model_desc import ArcModelDesc
 from src.engine.openvino.pipeline import PerfMetrics, VLMPipeline
 from src.engine.openvino.postprocess.parser import OutputFormat, OutputParser
 from src.engine.openvino.preprocess.media import Video
@@ -116,7 +117,7 @@ class OV_VLM:
         if loader.draft_model_path:
             logger.warning(f"[{loader.model_name}] speculative decoding is not supported by the openvino VLM engine; ignoring draft model")
         if loader.tool_call_parser:
-            logger.info(f"[{loader.model_name}] tool_call_parser is ignored: the openvino VLM engine parses the architecture's own format")
+            logger.info(f"[{loader.model_name}] tool_call_parser is ignored: the openvino VLM engine parses the model's own format")
         properties = dict(loader.runtime_config or {})
         if loader.cache_dir:
             properties["CACHE_DIR"] = loader.cache_dir
@@ -128,18 +129,19 @@ class OV_VLM:
             if scheduler is not None and getattr(scheduler, knob, None):
                 logger.warning(f"[{loader.model_name}] scheduler_config.{knob} is not supported by the openvino VLM engine; ignoring it (the cache is sized by max_model_len)")
         logger.info(f"[{loader.model_name}] loading openvino VLM on {loader.device} with {properties}")
+        desc = ArcModelDesc.of(loader.model_type)
         start = time.perf_counter()
         self.pipeline = VLMPipeline(
             loader.model_path,
+            desc,
             loader.device,
             properties,
             prefill_chunk=prefill_chunk,
             max_model_len=loader.max_model_len,
         )
-        description = self.pipeline.architecture.description
-        self.output_format = OutputFormat(self.pipeline.tokenizer, description.vocab, description.parser)
+        self.output_format = OutputFormat(self.pipeline.tokenizer, desc.vocab, desc.parser)
         self.load_time_s = time.perf_counter() - start
-        logger.info(f"[{loader.model_name}] loaded ({self.pipeline.architecture.name}, max_model_len={self.pipeline.max_model_len})")
+        logger.info(f"[{loader.model_name}] loaded ({desc.model_type.value}: {desc.name}, max_model_len={self.pipeline.max_model_len})")
 
     async def unload_model(self, registry, model_name: str) -> bool:
         removed = await registry.register_unload(model_name)

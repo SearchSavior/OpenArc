@@ -1,6 +1,6 @@
 """Vision encoders: run a ``VisionJob``'s tensors through the export's vision IRs.
 
-An encoder knows a dataflow between IRs (``architecture.Vision``), never a model: every shape, index, mask and
+An encoder knows a dataflow between IRs (``model_desc.Vision``), never a model: every shape, index, mask and
 position it consumes was computed by the preprocessor. It returns the job's feature rows (those ``job.rows`` picks),
 one per target, plus deepstack rows when the IRs produce them.
 """
@@ -14,7 +14,7 @@ from typing import Callable, ClassVar, Dict, Mapping, Optional, Tuple
 import numpy as np
 import openvino as ov
 
-from src.engine.openvino.architecture import Vision
+from src.engine.openvino.model_desc import Vision
 from src.engine.openvino.errors import VisionInputError
 from src.engine.openvino.ir import IRModel, ir_path
 from src.engine.openvino.preprocess.prepared import VisionJob

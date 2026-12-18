@@ -18,6 +18,8 @@ from typing import Any, Dict, Optional, Type
 
 from pydantic import BaseModel, ValidationError
 
+from src.engine.openvino.model_type import ArcModelType
+
 from src.server.schemas.modeling.contract_kokoro import OV_KokoroGenConfig
 from src.server.schemas.modeling.contract_ovgenai_diffusion import OVGenAI_DiffusionGenConfig
 from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_GenConfig
@@ -44,7 +46,8 @@ BLOCK_CONTRACTS: Dict[str, tuple[Type[BaseModel], Optional[str]]] = {
 
 # sampler_config applies only to llm/vlm.
 SAMPLER_BLOCK = "sampler_config"
-SAMPLER_MODEL_TYPES = {"llm", "vlm"}
+#: llm / vlm (ovgenai) and every model the openvino engine defines.
+SAMPLER_MODEL_TYPES = {"llm", "vlm", *(t.value for t in ArcModelType)}
 
 # One block shared by every qwen3_tts_* mode.
 SHARED_TTS_BLOCK = "qwen3_tts_config"
@@ -109,7 +112,7 @@ def validate_block(block_name: str, payload: Any, model_type: str) -> Dict[str, 
     if not block_applies_to(block_name, model_type):
         if block_name == SAMPLER_BLOCK:
             raise ValueError(
-                f"sampler_config is only valid for {sorted(SAMPLER_MODEL_TYPES)} models, "
+                f"sampler_config is only valid for llm, vlm and openvino engine models ({', '.join(t.value for t in ArcModelType)}), "
                 f"but this model is model_type '{model_type}'"
             )
         entry = BLOCK_CONTRACTS[block_name]

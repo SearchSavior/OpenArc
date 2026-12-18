@@ -2,8 +2,8 @@
 
 ``VLMPipeline`` composes three independent parts:
 
-0. ``architecture`` (``architecture.detect``): what the export is, identified from its graphs. Its
-   ``ModelDescription`` names the parts below.
+0. ``desc`` (``model_desc.ArcModelDesc``): the model the export is registered as. Its ``config.json`` and graphs are
+   checked against it, and it names the parts below.
 1. ``preprocessor`` (CPU, ``preprocess``): chat template, tokenizer and media -> ``PreparedPrompt`` (token ids,
    positions, vision jobs).
 2. ``embedder`` (device, ``embedder.PromptEmbedder``): runs the jobs' tensors through the vision IRs and the token
@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import numpy as np
 import openvino as ov
 
-from src.engine.openvino.architecture import Architecture, UnsupportedModelError, identify, read_signature
+from src.engine.openvino.model_desc import ArcModelDesc
 from src.engine.openvino.embedder import EmbeddedPrompt, PromptEmbedder
 from src.engine.openvino.ir import ir_path
 from src.engine.openvino.kv_cache import DeviceMemory, derive_max_model_len, generation_limit, resolve_max_model_len
@@ -78,6 +78,7 @@ class GenerationCancelled(Exception):
 class VLMPipeline:
     """A loaded VLM: preprocessor + embedder + paged language model.
 
+    :param desc: The model the export is (selected by its registered ``model_type``, ``ArcModelDesc.of``).
     :param model_dir: optimum-intel export (``openvino_*_model.xml`` + ``config.json``, ``tokenizer.json`` and the
         processor configs).
     :param device: OpenVINO device for every IR.
@@ -88,13 +89,12 @@ class VLMPipeline:
         by default, an int or ``"32k"``, or ``"auto"`` for the model's limit capped by free memory. The cache for it
         is reserved here, once (``kv_cache``).
     :param memory: What the device can give the cache (tests pass their own; measured after compilation otherwise).
-    :param architecture: Load the export as this architecture instead of identifying it (its description must still
-        match the graphs).
     """
 
     def __init__(
         self,
         model_dir: str | Path,
+        desc: ArcModelDesc,
         device: str = "CPU",
         properties: Optional[Mapping[str, Any]] = None,
         prefill_chunk: Optional[int] = None,
@@ -102,7 +102,6 @@ class VLMPipeline:
         core: Optional[ov.Core] = None,
         preprocessor: Optional[Preprocessor] = None,
         memory: Optional[Callable[[], DeviceMemory]] = None,
-        architecture: Optional[Architecture] = None,
     ):
         self.model_dir = Path(model_dir)
         self.device = device
@@ -110,25 +109,22 @@ class VLMPipeline:
         self.prefill_chunk = prefill_chunk
         self.core = core or ov.Core()
         self.config = read_json(self.model_dir / "config.json")
+        desc.check_config(self.config)  # before the graphs: a mis-registered model fails on what it is
         language = self.core.read_model(ir_path(self.model_dir, "language"))
-        signature = read_signature(self.model_dir, self.core, language)
-        if architecture is None:
-            architecture = identify(signature)
-        elif not architecture.description.matches(signature):
-            raise UnsupportedModelError(f"This export is not {architecture.name}: {', '.join(architecture.description.differences(signature))}")
-        logger.info("%s: %s", architecture.name, signature)
-        self.architecture = architecture
+        signature = desc.validate(self.model_dir, self.core, language)
+        logger.info("%s (%s): %s", desc.model_type.value, desc.name, signature)
+        self.desc = desc
         self.signature = signature
-        self.preprocessor = preprocessor or architecture.preprocessor(self.model_dir)
+        self.preprocessor = preprocessor or desc.preprocessor(self.model_dir)
         self.tokenizer = self.preprocessor.tokenizer
         self.model_max_len = derive_max_model_len(self.config)
         requested_len, fit_to_memory = resolve_max_model_len(max_model_len, self.model_max_len)
         # The embedder compiles first, so the cache reservation sees the memory its IRs take.
-        self.embedder = PromptEmbedder(self.model_dir, self.core, architecture, signature.lm_inputs, device, self.properties)
+        self.embedder = PromptEmbedder(self.model_dir, self.core, desc, signature.lm_inputs, device, self.properties)
         self.language_model = PagedLanguageModel(
             language,
             self.core,
-            architecture,
+            desc,
             device,
             self.properties,
             max_model_len=requested_len,

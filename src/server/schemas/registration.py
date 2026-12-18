@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.engine.openvino.model_type import VISION_LANGUAGE, ArcModelType
 from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import SchedulerConfigSchema
 
 
@@ -20,34 +21,48 @@ class ModelStatus(str, Enum):
     FAILED = "failed"
 
 
-class ModelType(str, Enum):
-    """
-    Internal routing to the correct inference pipeline.
+#: Model types of the engines whose models are configured by hand (one value covers many checkpoints).
+_ROUTED_MODEL_TYPES = {
+    "LLM": "llm",
+    "VLM": "vlm",
+    "WHISPER": "whisper",
+    "QWEN3_ASR": "qwen3_asr",
+    "KOKORO": "kokoro",
+    "QWEN3_TTS_CUSTOM_VOICE": "qwen3_tts_custom_voice",
+    "QWEN3_TTS_VOICE_DESIGN": "qwen3_tts_voice_design",
+    "QWEN3_TTS_VOICE_CLONE": "qwen3_tts_voice_clone",
+    "EMB": "emb",
+    "RERANK": "rerank",
+    "DIFFUSION": "diffusion",
+}
 
-    Options:
-    - llm: Text-to-text LLM models
-    - vlm: Image-to-text VLM models
-    - whisper: Whisper ASR models
-    - qwen3_asr: Qwen3 ASR models
-    - kokoro: Kokoro TTS models
-    - qwen3_tts_custom_voice: Qwen3-TTS with predefined speaker
-    - qwen3_tts_voice_design: Qwen3-TTS with free-form voice description
-    - qwen3_tts_voice_clone: Qwen3-TTS cloning a reference audio
-    - emb: Text-to-vector models
-    - rerank: Reranker models
-    - diffusion: Text-to-image diffusion models"""
+#: Internal routing to the correct inference pipeline.
+#:
+#: Options:
+#: - llm: Text-to-text LLM models (ovgenai)
+#: - vlm: Image-to-text VLM models (ovgenai)
+#: - whisper: Whisper ASR models
+#: - qwen3_asr: Qwen3 ASR models
+#: - kokoro: Kokoro TTS models
+#: - qwen3_tts_custom_voice / qwen3_tts_voice_design / qwen3_tts_voice_clone: Qwen3-TTS modes
+#: - emb: Text-to-vector models
+#: - rerank: Reranker models
+#: - diffusion: Text-to-image diffusion models
+#: - one value per model the openvino engine defines (``ArcModelType``: qwen3_vl, qwen3_5, gemma4, ...), equal to
+#:   the export's ``config.json`` ``model_type``. The engine owns these definitions; they are listed here from it.
+ModelType = Enum(
+    "ModelType",
+    {**_ROUTED_MODEL_TYPES, **{t.name: t.value for t in ArcModelType}},
+    type=str,
+    module=__name__,
+)
+ModelType.__doc__ = "Internal routing to the correct inference pipeline (see the comment above its definition)."
 
-    LLM = "llm"
-    VLM = "vlm"
-    WHISPER = "whisper"
-    QWEN3_ASR = "qwen3_asr"
-    KOKORO = "kokoro"
-    QWEN3_TTS_CUSTOM_VOICE = "qwen3_tts_custom_voice"
-    QWEN3_TTS_VOICE_DESIGN = "qwen3_tts_voice_design"
-    QWEN3_TTS_VOICE_CLONE = "qwen3_tts_voice_clone"
-    EMB = "emb"
-    RERANK = "rerank"
-    DIFFUSION = "diffusion"
+
+def is_vision_language(model_type: Any) -> bool:
+    """Whether a model of ``model_type`` takes images: ``vlm`` (ovgenai) or a vision-language ``ArcModelType``."""
+    value = str(getattr(model_type, "value", model_type))
+    return value == "vlm" or value in VISION_LANGUAGE
 
 
 class EngineType(str, Enum):
