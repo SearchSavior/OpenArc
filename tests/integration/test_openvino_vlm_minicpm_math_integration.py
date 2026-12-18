@@ -9,8 +9,8 @@ torch = pytest.importorskip("torch")
 vision_utils = pytest.importorskip("transformers.vision_utils")
 mcpm47 = pytest.importorskip("transformers.models.minicpmv4_7.modeling_minicpmv4_7")
 
-from src.engine.openvino.vlm.errors import VisionInputError  # noqa: E402
-from src.engine.openvino.vlm.preprocess.minicpm import (  # noqa: E402
+from src.engine.openvino.errors import VisionInputError  # noqa: E402
+from src.engine.openvino.preprocess.minicpm import (  # noqa: E402
     canvas_positions,
     grouping_index,
     nearest_position_ids,

@@ -9,8 +9,8 @@ torch = pytest.importorskip("torch")
 qwen3_vl = pytest.importorskip("transformers.models.qwen3_vl.modeling_qwen3_vl")
 vision_utils = pytest.importorskip("transformers.vision_utils")
 
-from src.engine.openvino.vlm.errors import VisionInputError  # noqa: E402
-from src.engine.openvino.vlm.preprocess.qwen import (  # noqa: E402
+from src.engine.openvino.errors import VisionInputError  # noqa: E402
+from src.engine.openvino.preprocess.qwen import (  # noqa: E402
     block_attention_mask,
     interpolation_indices_and_weights,
     merge_order,

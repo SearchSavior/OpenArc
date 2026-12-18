@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import numpy as np
 from PIL import Image
 
-from src.engine.openvino.vlm.errors import VisionInputError
+from src.engine.openvino.errors import VisionInputError
 
 # PIL resampling filter ids, as preprocessing configs store them.
 NEAREST, LANCZOS, BILINEAR, BICUBIC, BOX, HAMMING = 0, 1, 2, 3, 4, 5

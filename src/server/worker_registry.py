@@ -11,8 +11,8 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
 from src.engine.ov_genai.llm import OVGenAI_LLM
 from src.engine.ov_genai.vlm import OVGenAI_VLM
-from src.engine.openvino.vlm.errors import ContextLengthError, VisionInputError
-from src.engine.openvino.vlm.engine import OV_VLM
+from src.engine.openvino.errors import ContextLengthError, VisionInputError
+from src.engine.openvino.engine import OV_VLM
 from src.server.utils.structured_output import ResponseFormatError
 from src.engine.ov_genai.whisper import OVGenAI_Whisper
 from src.engine.audio import AudioDecodeError

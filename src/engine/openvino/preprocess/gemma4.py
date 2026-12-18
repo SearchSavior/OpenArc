@@ -22,10 +22,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
-from src.engine.openvino.vlm.preprocess.media import PixelConfig, Video, resize
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.preprocess.base import Preprocessor, iterate, split_positions
+from src.engine.openvino.preprocess.media import PixelConfig, Video, resize
+from src.engine.openvino.preprocess.prepared import PreparedPrompt, VisionJob
 
 SUPPORTED_SOFT_TOKENS = (70, 140, 280, 560, 1120)
 TOKEN_TYPE_IMAGE = 1

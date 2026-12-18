@@ -36,7 +36,7 @@ import numpy as np
 import openvino as ov
 from openvino import opset13 as ops
 
-from src.engine.openvino.vlm.architecture import (
+from src.engine.openvino.architecture import (
     Architecture,
     LMHead,
     ModelDescription,
@@ -45,8 +45,8 @@ from src.engine.openvino.vlm.architecture import (
     language_inputs,
     language_states,
 )
-from src.engine.openvino.vlm.errors import ContextLengthError
-from src.engine.openvino.vlm.kv_cache import (
+from src.engine.openvino.errors import ContextLengthError
+from src.engine.openvino.kv_cache import (
     CacheLayout,
     DeviceMemory,
     PagedCache,

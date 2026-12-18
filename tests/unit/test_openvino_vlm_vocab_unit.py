@@ -23,10 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_openvino_vlm_hub_postprocess_unit import ASSISTANT, TOOLS, _turn  # noqa: E402
 from vlm_hub import RELEASED, TINY_MODELS, architecture, architecture_name, output_format, preprocessor, released_dir, released_preprocessor  # noqa: E402
 
-from src.engine.openvino.vlm.architecture import Architecture  # noqa: E402
-from src.engine.openvino.vlm.postprocess.parser import Gemma4Parser, OutputFormat  # noqa: E402
-from src.engine.openvino.vlm.postprocess.text_stream import TextStream  # noqa: E402
-from src.engine.openvino.vlm.text.vocab import Gemma4Vocab, Qwen3VLVocab, Qwen35Vocab, VocabularyError  # noqa: E402
+from src.engine.openvino.architecture import Architecture  # noqa: E402
+from src.engine.openvino.postprocess.parser import Gemma4Parser, OutputFormat  # noqa: E402
+from src.engine.openvino.postprocess.text_stream import TextStream  # noqa: E402
+from src.engine.openvino.text.vocab import Gemma4Vocab, Qwen3VLVocab, Qwen35Vocab, VocabularyError  # noqa: E402
 
 MODELS = list(RELEASED)
 SOURCES = [("released", m) for m in RELEASED] + [("tiny", m) for m in TINY_MODELS]

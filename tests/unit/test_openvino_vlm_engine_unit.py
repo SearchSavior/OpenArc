@@ -11,16 +11,16 @@ import pytest
 from PIL import Image
 
 import src.server.worker_registry as worker_module
-from src.engine.openvino.vlm import engine as engine_module
-from src.engine.openvino.vlm.engine import OV_VLM, parse_messages
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.pipeline import GenerationResult, PerfMetrics
-from src.engine.openvino.vlm.postprocess.parser import HermesParser, OutputFormat
-from src.engine.openvino.vlm.text.vocab import Vocab
-from src.engine.openvino.vlm.kv_cache import ContextLengthError, generation_limit
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
-from src.engine.openvino.vlm.text.tokenizer import Tokenizer
-from src.engine.openvino.vlm.sampler import GenerationConfig
+from src.engine.openvino import engine as engine_module
+from src.engine.openvino.engine import OV_VLM, parse_messages
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.pipeline import GenerationResult, PerfMetrics
+from src.engine.openvino.postprocess.parser import HermesParser, OutputFormat
+from src.engine.openvino.text.vocab import Vocab
+from src.engine.openvino.kv_cache import ContextLengthError, generation_limit
+from src.engine.openvino.preprocess.prepared import PreparedPrompt
+from src.engine.openvino.text.tokenizer import Tokenizer
+from src.engine.openvino.sampler import GenerationConfig
 from src.server.model_registry import MODEL_CLASS_REGISTRY
 from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_GenConfig
 from src.server.schemas.registration import EngineType, ModelLoadConfig, ModelType
@@ -269,7 +269,7 @@ def test_unload_releases_pipeline():
 
 # ------------------------------------------------------------------------------------------- server wiring
 def test_openvino_vlm_route_is_registered():
-    assert MODEL_CLASS_REGISTRY[(EngineType.OPENVINO, ModelType.VLM)] == "src.engine.openvino.vlm.engine.OV_VLM"
+    assert MODEL_CLASS_REGISTRY[(EngineType.OPENVINO, ModelType.VLM)] == "src.engine.openvino.engine.OV_VLM"
     assert MODEL_CLASS_REGISTRY[(EngineType.OV_GENAI, ModelType.VLM)] == "src.engine.ov_genai.vlm.OVGenAI_VLM"
 
 

@@ -27,14 +27,14 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import numpy as np
 import openvino as ov
 
-from src.engine.openvino.vlm.architecture import Architecture, UnsupportedModelError, identify, read_signature
-from src.engine.openvino.vlm.embedder import EmbeddedPrompt, PromptEmbedder
-from src.engine.openvino.vlm.ir import ir_path
-from src.engine.openvino.vlm.kv_cache import DeviceMemory, derive_max_model_len, generation_limit, resolve_max_model_len
-from src.engine.openvino.vlm.paged import PagedLanguageModel
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, read_json
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
-from src.engine.openvino.vlm.sampler import GenerationConfig, Sampler
+from src.engine.openvino.architecture import Architecture, UnsupportedModelError, identify, read_signature
+from src.engine.openvino.embedder import EmbeddedPrompt, PromptEmbedder
+from src.engine.openvino.ir import ir_path
+from src.engine.openvino.kv_cache import DeviceMemory, derive_max_model_len, generation_limit, resolve_max_model_len
+from src.engine.openvino.paged import PagedLanguageModel
+from src.engine.openvino.preprocess.base import Preprocessor, read_json
+from src.engine.openvino.preprocess.prepared import PreparedPrompt
+from src.engine.openvino.sampler import GenerationConfig, Sampler
 
 logger = logging.getLogger(__name__)
 

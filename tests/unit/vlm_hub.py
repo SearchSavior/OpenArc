@@ -157,7 +157,7 @@ def released_dir(name: str) -> Path:
 
 
 def architecture(name: str):
-    from src.engine.openvino.vlm.architecture import Architecture
+    from src.engine.openvino.architecture import Architecture
 
     return Architecture[architecture_name(name)]
 
@@ -174,7 +174,7 @@ def released_preprocessor(name: str):
 
 def output_format(pre):
     """The output format of a preprocessor's architecture, on its tokenizer."""
-    from src.engine.openvino.vlm.postprocess.parser import OutputFormat
+    from src.engine.openvino.postprocess.parser import OutputFormat
 
     description = pre.architecture.description
     return OutputFormat(pre.tokenizer, description.vocab, description.parser)
@@ -182,7 +182,7 @@ def output_format(pre):
 
 def request(name: str, mode: str, image_size=(96, 128), frames: int = 4) -> Tuple[List[Dict[str, Any]], list, list]:
     """(messages, images, videos) of a ``text|image|video|both`` request, as the tiny_vlm parity tests send it."""
-    from src.engine.openvino.vlm.preprocess.media import Video
+    from src.engine.openvino.preprocess.media import Video
 
     messages, images, videos, metadata, _ = media.request(mode, image_size, frames)
     return messages, images, [Video.of(v, m) for v, m in zip(videos, metadata or [])]

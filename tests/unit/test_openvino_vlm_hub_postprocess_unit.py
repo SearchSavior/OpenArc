@@ -25,8 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vlm_hub import RELEASED, output_format, released_dir  # noqa: E402
 from vlm_hub import released_preprocessor as preprocessor  # noqa: E402
 
-from src.engine.openvino.vlm.postprocess.parser import CONTENT, REASONING, OutputFormat  # noqa: E402
-from src.engine.openvino.vlm.sampler import GenerationConfig  # noqa: E402
+from src.engine.openvino.postprocess.parser import CONTENT, REASONING, OutputFormat  # noqa: E402
+from src.engine.openvino.sampler import GenerationConfig  # noqa: E402
 
 MODELS = list(RELEASED)
 TOOLS = [

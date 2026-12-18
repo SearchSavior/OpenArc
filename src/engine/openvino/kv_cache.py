@@ -26,7 +26,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import openvino as ov
 
-from src.engine.openvino.vlm.errors import ContextLengthError
+from src.engine.openvino.errors import ContextLengthError
 
 GIB = 1024**3
 AUTO = -1  # ``max_model_len`` "auto": the model's limit, or the longest that fits in memory

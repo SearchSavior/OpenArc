@@ -20,8 +20,8 @@ from __future__ import annotations
 import logging
 from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 
-from src.engine.openvino.vlm.postprocess.text_stream import TextStream
-from src.engine.openvino.vlm.postprocess.tool_calls import (
+from src.engine.openvino.postprocess.text_stream import TextStream
+from src.engine.openvino.postprocess.tool_calls import (
     Call,
     ToolCallError,
     ToolSchemas,
@@ -31,8 +31,8 @@ from src.engine.openvino.vlm.postprocess.tool_calls import (
     parse_hermes,
     parse_qwen_xml,
 )
-from src.engine.openvino.vlm.text.tokenizer import Tokenizer
-from src.engine.openvino.vlm.text.vocab import Vocab, VocabularyError
+from src.engine.openvino.text.tokenizer import Tokenizer
+from src.engine.openvino.text.vocab import Vocab, VocabularyError
 
 logger = logging.getLogger(__name__)
 

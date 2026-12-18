@@ -14,10 +14,10 @@ from typing import Callable, ClassVar, Dict, Mapping, Optional, Tuple
 import numpy as np
 import openvino as ov
 
-from src.engine.openvino.vlm.architecture import Vision
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.ir import IRModel, ir_path
-from src.engine.openvino.vlm.preprocess.prepared import VisionJob
+from src.engine.openvino.architecture import Vision
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.ir import IRModel, ir_path
+from src.engine.openvino.preprocess.prepared import VisionJob
 
 Compile = Callable[[str], IRModel]
 

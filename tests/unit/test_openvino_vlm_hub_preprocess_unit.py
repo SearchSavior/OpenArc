@@ -34,9 +34,9 @@ if __package__ in (None, ""):
 
 from vlm_hub import CASES, RELEASED, TINY_MODELS, architecture, case_id, hub_dir, prepare, preprocessor, released_preprocessor  # noqa: E402
 
-from src.engine.openvino.vlm.errors import VisionInputError  # noqa: E402
-from src.engine.openvino.vlm.text import chat_template  # noqa: E402
-from src.engine.openvino.vlm.text.chat_template import MARK_END, MARK_START  # noqa: E402
+from src.engine.openvino.errors import VisionInputError  # noqa: E402
+from src.engine.openvino.text import chat_template  # noqa: E402
+from src.engine.openvino.text.chat_template import MARK_END, MARK_START  # noqa: E402
 
 GOLDEN = Path(__file__).with_name("golden") / "openvino_vlm_hub_preprocess.json"
 #: The date templates render with ``strftime_now`` (Muse Glimmer writes it): the snapshot must not depend on today.
@@ -164,7 +164,7 @@ def test_loads_from_hub_json_alone(model):
 
 def test_a_preprocessor_is_its_architectures():
     """An architecture builds its own preprocessor class; another's is refused."""
-    from src.engine.openvino.vlm.preprocess.qwen import QwenVLPreprocessor
+    from src.engine.openvino.preprocess.qwen import QwenVLPreprocessor
 
     gemma = "Gemma4ForConditionalGeneration"
     with pytest.raises(TypeError, match="Gemma4ForConditionalGeneration is preprocessed by Gemma4Preprocessor"):
@@ -178,8 +178,8 @@ def test_preprocessing_imports_no_inference_stack():
         "import json, sys\n"
         "sys.path.insert(0, 'tests/unit')\n"
         "from vlm_hub import media\n"
-        "from src.engine.openvino.vlm.architecture import Architecture\n"
-        "from src.engine.openvino.vlm.postprocess.parser import OutputFormat\n"
+        "from src.engine.openvino.architecture import Architecture\n"
+        "from src.engine.openvino.postprocess.parser import OutputFormat\n"
         f"for model, (name, path) in json.loads({json.dumps(json.dumps(dirs))}).items():\n"
         "    description = Architecture[name].description\n"
         "    pre = Architecture[name].preprocessor(path)\n"

@@ -8,7 +8,7 @@ _EXPORTS = {
     "OVGenAI_VLM": "src.engine.ov_genai.vlm",
     "OVGenAI_Whisper": "src.engine.ov_genai.whisper",
     "OV_Kokoro": "src.engine.openvino.kokoro",
-    "OV_VLM": "src.engine.openvino.vlm.engine",
+    "OV_VLM": "src.engine.openvino.engine",
     "ChunkStreamer": "src.engine.ov_genai.streamers",
 }
 

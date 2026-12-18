@@ -29,9 +29,9 @@ import pytest
 from build_fixtures import TINY_MODELS, fixtures_dir
 from media import request
 
-from src.engine.openvino.vlm.architecture import Architecture
-from src.engine.openvino.vlm.pipeline import VLMPipeline
-from src.engine.openvino.vlm.preprocess.media import Video
+from src.engine.openvino.architecture import Architecture
+from src.engine.openvino.pipeline import VLMPipeline
+from src.engine.openvino.preprocess.media import Video
 
 F32 = {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}
 NEW_TOKENS = 6
@@ -182,7 +182,7 @@ def test_chunked_prefill_and_cache_growth_match_one_shot(model):
 def test_engine_imports_without_genai():
     code = (
         "import sys; sys.modules['openvino_genai'] = None\n"
-        "import src.engine.openvino.vlm.engine, src.engine.streaming as s\n"
+        "import src.engine.openvino.engine, src.engine.streaming as s\n"
         "assert not s.HAVE_GENAI\n"
         "assert 'openvino_genai' not in [m for m, v in sys.modules.items() if v is not None]\n"
     )

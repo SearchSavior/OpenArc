@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import FrozenSet, List
 
-from src.engine.openvino.vlm.text.tokenizer import Tokenizer
+from src.engine.openvino.text.tokenizer import Tokenizer
 
 REPLACEMENT = "\ufffd"
 

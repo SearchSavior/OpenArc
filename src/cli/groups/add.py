@@ -30,7 +30,7 @@ class MaxModelLenType(click.ParamType):
     def convert(self, value, param, ctx):
         if value is None:
             return None
-        from src.engine.openvino.vlm.kv_cache import parse_max_model_len  # imports OpenVINO: only when used
+        from src.engine.openvino.kv_cache import parse_max_model_len  # imports OpenVINO: only when used
 
         try:
             parse_max_model_len(value)

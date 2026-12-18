@@ -18,7 +18,7 @@ from __future__ import annotations
 from enum import IntEnum
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-from src.engine.openvino.vlm.text.tokenizer import Tokenizer
+from src.engine.openvino.text.tokenizer import Tokenizer
 
 
 class VocabularyError(ValueError):

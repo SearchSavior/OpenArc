@@ -25,15 +25,15 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, AbstractSet, FrozenSet, Iterable, List, Optional, Tuple, Type
 
-from src.engine.openvino.vlm.postprocess.parser import Gemma4Parser, HermesParser, MuseGlimmerParser, OutputParser, QwenXMLParser
-from src.engine.openvino.vlm.preprocess.base import Preprocessor
-from src.engine.openvino.vlm.preprocess.gemma4 import Gemma4Preprocessor, Gemma4UnifiedPreprocessor
-from src.engine.openvino.vlm.preprocess.lfm3 import LFM3OmniPreprocessor, LFM3VLPreprocessor
-from src.engine.openvino.vlm.preprocess.minicpm import MiniCPMV4_7Preprocessor
-from src.engine.openvino.vlm.preprocess.muse_glimmer import MuseGlimmerPreprocessor
-from src.engine.openvino.vlm.preprocess.qwen import Qwen3_5Preprocessor, QwenVLPreprocessor
-from src.engine.openvino.vlm.text.tokenizer import Tokenizer
-from src.engine.openvino.vlm.text.vocab import (
+from src.engine.openvino.postprocess.parser import Gemma4Parser, HermesParser, MuseGlimmerParser, OutputParser, QwenXMLParser
+from src.engine.openvino.preprocess.base import Preprocessor
+from src.engine.openvino.preprocess.gemma4 import Gemma4Preprocessor, Gemma4UnifiedPreprocessor
+from src.engine.openvino.preprocess.lfm3 import LFM3OmniPreprocessor, LFM3VLPreprocessor
+from src.engine.openvino.preprocess.minicpm import MiniCPMV4_7Preprocessor
+from src.engine.openvino.preprocess.muse_glimmer import MuseGlimmerPreprocessor
+from src.engine.openvino.preprocess.qwen import Qwen3_5Preprocessor, QwenVLPreprocessor
+from src.engine.openvino.text.tokenizer import Tokenizer
+from src.engine.openvino.text.vocab import (
     Gemma4Vocab,
     LFM3OmniVocab,
     LFM3Vocab,

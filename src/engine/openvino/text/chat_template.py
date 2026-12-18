@@ -29,7 +29,7 @@ import jinja2.meta
 import jinja2.nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-from src.engine.openvino.vlm.text.tokenizer import Tokenizer
+from src.engine.openvino.text.tokenizer import Tokenizer
 
 MARK_START = "\U000f0000"
 MARK_END = "\U000f0001"

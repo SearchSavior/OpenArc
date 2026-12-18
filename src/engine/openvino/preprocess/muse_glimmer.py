@@ -18,10 +18,10 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
-from src.engine.openvino.vlm.preprocess.media import LANCZOS, PixelConfig, Video, resize
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.preprocess.base import Preprocessor, iterate, split_positions
+from src.engine.openvino.preprocess.media import LANCZOS, PixelConfig, Video, resize
+from src.engine.openvino.preprocess.prepared import PreparedPrompt, VisionJob
 
 
 def smart_resize(height: int, width: int, patch_size: int, max_tokens: int) -> Tuple[int, int]:

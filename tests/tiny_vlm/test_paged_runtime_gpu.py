@@ -30,9 +30,9 @@ from test_paged_runtime import (  # the CPU suite's fixtures and expectations
     _run,
 )
 
-from src.engine.openvino.vlm.errors import ContextLengthError
-from src.engine.openvino.vlm.kv_cache import CacheMemoryError, DeviceMemory, gpu_memory
-from src.engine.openvino.vlm.paged import PagedLanguageModel
+from src.engine.openvino.errors import ContextLengthError
+from src.engine.openvino.kv_cache import CacheMemoryError, DeviceMemory, gpu_memory
+from src.engine.openvino.paged import PagedLanguageModel
 
 pytestmark = pytest.mark.gpu
 

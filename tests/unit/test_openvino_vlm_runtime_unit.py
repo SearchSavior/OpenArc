@@ -8,14 +8,14 @@ import sys
 import numpy as np
 import pytest
 
-from src.engine.openvino.vlm.architecture import Architecture, LMInput, UnsupportedModelError
-from src.engine.openvino.vlm.embedder import SOURCES, PromptEmbedder
-from src.engine.openvino.vlm.encoders import ENCODERS, Encoder, EncoderOutput
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.postprocess.parser import OutputParser
-from src.engine.openvino.vlm.preprocess.base import Preprocessor
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
-from src.engine.openvino.vlm.sampler import GenerationConfig, Sampler
+from src.engine.openvino.architecture import Architecture, LMInput, UnsupportedModelError
+from src.engine.openvino.embedder import SOURCES, PromptEmbedder
+from src.engine.openvino.encoders import ENCODERS, Encoder, EncoderOutput
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.postprocess.parser import OutputParser
+from src.engine.openvino.preprocess.base import Preprocessor
+from src.engine.openvino.preprocess.prepared import PreparedPrompt, VisionJob
+from src.engine.openvino.sampler import GenerationConfig, Sampler
 
 
 # ------------------------------------------------------------------------------------------------ sampler
@@ -260,7 +260,7 @@ def test_ir_inputs_are_fitted_to_the_port_rank(tmp_path):
     ov = pytest.importorskip("openvino")
     from openvino import opset13 as ops
 
-    from src.engine.openvino.vlm.ir import IRModel
+    from src.engine.openvino.ir import IRModel
 
     x = ops.parameter([1, -1], np.int64, name="position_ids")
     model = ov.Model([ops.multiply(x, ops.constant(np.int64(2)))], [x], "double")

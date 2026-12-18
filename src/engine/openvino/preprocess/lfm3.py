@@ -17,12 +17,12 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.base import Preprocessor, iterate, split_positions
-from src.engine.openvino.vlm.preprocess.media import Video
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
-from src.engine.openvino.vlm.preprocess.qwen import QwenVisionProcessor, grids_of, merge_order
-from src.engine.openvino.vlm.text.chat_template import MARK_START
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.preprocess.base import Preprocessor, iterate, split_positions
+from src.engine.openvino.preprocess.media import Video
+from src.engine.openvino.preprocess.prepared import PreparedPrompt, VisionJob
+from src.engine.openvino.preprocess.qwen import QwenVisionProcessor, grids_of, merge_order
+from src.engine.openvino.text.chat_template import MARK_START
 
 OMNI_SUPPRESSED_TOKENS = (
     "audio_token_id",

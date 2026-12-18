@@ -11,9 +11,9 @@ import openvino as ov
 import pytest
 from openvino import opset13 as ops
 
-from src.engine.openvino.vlm import kv_cache
-from src.engine.openvino.vlm.errors import ContextLengthError
-from src.engine.openvino.vlm.kv_cache import (
+from src.engine.openvino import kv_cache
+from src.engine.openvino.errors import ContextLengthError
+from src.engine.openvino.kv_cache import (
     AUTO,
     GIB,
     CacheLayout,

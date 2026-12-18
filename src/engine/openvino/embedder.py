@@ -20,13 +20,13 @@ from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Tuple
 import numpy as np
 import openvino as ov
 
-from src.engine.openvino.vlm.architecture import Architecture, LMInput
-from src.engine.openvino.vlm.encoders import Encoder, EncoderOutput, load_encoder
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.ir import IRModel, ir_path
-from src.engine.openvino.vlm.paged import PagedStep
-from src.engine.openvino.vlm.preprocess.base import first_int, read_json, runs
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt, VisionJob
+from src.engine.openvino.architecture import Architecture, LMInput
+from src.engine.openvino.encoders import Encoder, EncoderOutput, load_encoder
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.ir import IRModel, ir_path
+from src.engine.openvino.paged import PagedStep
+from src.engine.openvino.preprocess.base import first_int, read_json, runs
+from src.engine.openvino.preprocess.prepared import PreparedPrompt, VisionJob
 
 POSITIONS = "position_ids"
 

@@ -14,7 +14,7 @@ from typing import Any, Dict, FrozenSet, List, Optional
 
 import numpy as np
 
-from src.engine.openvino.vlm.errors import VisionInputError
+from src.engine.openvino.errors import VisionInputError
 
 
 @dataclass

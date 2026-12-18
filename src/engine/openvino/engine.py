@@ -25,12 +25,12 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image
 
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.pipeline import PerfMetrics, VLMPipeline
-from src.engine.openvino.vlm.postprocess.parser import OutputFormat, OutputParser
-from src.engine.openvino.vlm.preprocess.media import Video
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
-from src.engine.openvino.vlm.sampler import GenerationConfig
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.pipeline import PerfMetrics, VLMPipeline
+from src.engine.openvino.postprocess.parser import OutputFormat, OutputParser
+from src.engine.openvino.preprocess.media import Video
+from src.engine.openvino.preprocess.prepared import PreparedPrompt
+from src.engine.openvino.sampler import GenerationConfig
 from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_GenConfig
 from src.server.schemas.registration import ModelLoadConfig
 from src.server.utils.chat import flatten_message_content, normalize_tool_calls_for_template

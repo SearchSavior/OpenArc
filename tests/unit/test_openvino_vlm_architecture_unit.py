@@ -14,7 +14,7 @@ import itertools
 
 import pytest
 
-from src.engine.openvino.vlm.architecture import (
+from src.engine.openvino.architecture import (
     COMMON_LM_INPUTS,
     STATE_CACHES,
     Architecture,

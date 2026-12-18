@@ -24,12 +24,12 @@ from typing import Any, Callable, ClassVar, Dict, List, Mapping, Optional, Seque
 
 import numpy as np
 
-from src.engine.openvino.vlm.errors import VisionInputError
-from src.engine.openvino.vlm.preprocess.media import Video, to_rgb
-from src.engine.openvino.vlm.preprocess.prepared import PreparedPrompt
-from src.engine.openvino.vlm.text.chat_template import MARK_END, MARK_START, ChatTemplate, RenderedPrompt
-from src.engine.openvino.vlm.text.tokenizer import Tokenizer
-from src.engine.openvino.vlm.text.vocab import Vocab
+from src.engine.openvino.errors import VisionInputError
+from src.engine.openvino.preprocess.media import Video, to_rgb
+from src.engine.openvino.preprocess.prepared import PreparedPrompt
+from src.engine.openvino.text.chat_template import MARK_END, MARK_START, ChatTemplate, RenderedPrompt
+from src.engine.openvino.text.tokenizer import Tokenizer
+from src.engine.openvino.text.vocab import Vocab
 
 _UNMARKED = f"(?<!{MARK_START})"
 

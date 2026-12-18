@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vlm_hub import RELEASED, released_dir  # noqa: E402
 
-from src.engine.openvino.vlm.kv_cache import derive_max_model_len  # noqa: E402
+from src.engine.openvino.kv_cache import derive_max_model_len  # noqa: E402
 
 MAX_MODEL_LEN = {
     "Qwen3VLForConditionalGeneration": 262_144,

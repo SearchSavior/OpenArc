@@ -33,13 +33,13 @@ import pytest
 from build_fixtures import TINY_MODELS, fixtures_dir
 from media import request
 
-from src.engine.openvino.vlm.architecture import Architecture, LMHead, UnsupportedModelError
-from src.engine.openvino.vlm.ir import ir_path
-from src.engine.openvino.vlm.errors import ContextLengthError
-from src.engine.openvino.vlm.kv_cache import GIB, CacheMemoryError, DeviceMemory, derive_max_model_len
-from src.engine.openvino.vlm.paged import PagedLanguageModel, PagedStep, prepare_model_for_paged_attention
-from src.engine.openvino.vlm.pipeline import VLMPipeline
-from src.engine.openvino.vlm.preprocess.media import Video
+from src.engine.openvino.architecture import Architecture, LMHead, UnsupportedModelError
+from src.engine.openvino.ir import ir_path
+from src.engine.openvino.errors import ContextLengthError
+from src.engine.openvino.kv_cache import GIB, CacheMemoryError, DeviceMemory, derive_max_model_len
+from src.engine.openvino.paged import PagedLanguageModel, PagedStep, prepare_model_for_paged_attention
+from src.engine.openvino.pipeline import VLMPipeline
+from src.engine.openvino.preprocess.media import Video
 
 ROOT = fixtures_dir()
 CPU_BLOCK_SIZE = 32  # the CPU plugin's choice, read off every compiled value cache
