@@ -126,6 +126,8 @@ def test_forward_runs_compiled_model(load_config: ModelLoadConfig) -> None:
 
 
 def test_chunk_forward_pass_yields_chunks(monkeypatch: pytest.MonkeyPatch, load_config: ModelLoadConfig) -> None:
+    import torch
+
     kokoro = OV_Kokoro(load_config)
     kokoro.model = object()
     kokoro.make_chunks = MagicMock(return_value=["Chunk one", "Chunk two"])  # type: ignore[assignment]
@@ -139,7 +141,7 @@ def test_chunk_forward_pass_yields_chunks(monkeypatch: pytest.MonkeyPatch, load_
 
     class DummyResult:
         def __init__(self, text: str) -> None:
-            self.audio = f"audio:{text}"
+            self.audio = torch.zeros(len(text))
 
     class DummyPipeline:
         def __init__(self, model, lang_code):
