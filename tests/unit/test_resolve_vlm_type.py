@@ -63,3 +63,13 @@ def test_config_model_type_is_ignored_even_when_it_contains_supported_architectu
 
     with pytest.raises(ValueError, match="Supported architectures"):
         resolve_vlm_vision_token(str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration"],
+)
+def test_qwen4_architectures_use_qwen_vision_token(tmp_path, architecture) -> None:
+    _write_config(tmp_path, {"architectures": [architecture], "model_type": "qwen4_moe"})
+
+    assert resolve_vlm_vision_token(str(tmp_path)) == "<|vision_start|><|image_pad|><|vision_end|>"

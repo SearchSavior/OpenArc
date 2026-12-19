@@ -15,6 +15,10 @@ ARCHITECTURE_VISION_TOKENS = {
     "Gemma3ForConditionalGeneration": "<start_of_image>",
     "Qwen3_5ForConditionalGeneration": "<|vision_start|><|image_pad|><|vision_end|>",
     "Qwen3_5MoeForConditionalGeneration": "<|vision_start|><|image_pad|><|vision_end|>",
+    # Qwen4-MoE (model_type qwen4_moe) and Qwen3.8-Flash-Next (qwen4_exp): Qwen3.5 vocabulary,
+    # Qwen3-VL processor; openvino.genai runs both as VLMModelType::QWEN4_EXP.
+    "Qwen4MoeForConditionalGeneration": "<|vision_start|><|image_pad|><|vision_end|>",
+    "Qwen4ExpForConditionalGeneration": "<|vision_start|><|image_pad|><|vision_end|>",
     "Qwen3VLForConditionalGeneration": "<|vision_start|><|image_pad|><|vision_end|>",
     "Qwen2_5_VLForConditionalGeneration": "<|vision_start|><|image_pad|><|vision_end|>",
     "Qwen2VLForConditionalGeneration": "<|vision_start|><|image_pad|><|vision_end|>",
