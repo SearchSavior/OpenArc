@@ -243,7 +243,14 @@ class ServerConfig:
         model = models.get(model_name)
         if not model:
             return None
-        return self._resolve_model_paths(self._unwrap_model_entry(model))
+        load_fields, blocks = self._split_model_entry(model)
+        resolved = self._resolve_model_paths(load_fields)
+        # Forward sibling request-default blocks (sampler_config, ...) so the
+        # `openarc load` HTTP path matches server-startup loading
+        # (`get_model_load_config`); otherwise config.yaml defaults are dropped.
+        if blocks:
+            resolved["model_config_blocks"] = blocks
+        return resolved
 
     def get_all_models(self) -> Dict[str, Dict[str, Any]]:
         """

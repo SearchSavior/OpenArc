@@ -123,6 +123,42 @@ def test_get_model_config_still_accepts_flat_entry(tmp_path: Path) -> None:
     assert cfg.get_model_config("a")["model_type"] == "llm"
 
 
+def test_get_model_config_carries_sampler_blocks_for_cli_load_220(tmp_path: Path) -> None:
+    """`openarc load` must forward sibling request-default blocks, matching
+    server-startup loading (`get_model_load_config`)."""
+    cfg = _cfg(tmp_path)
+    _write(
+        cfg,
+        {
+            "models": {
+                "qwen": {
+                    "load_config": {
+                        "model_name": "qwen",
+                        "model_path": "/p",
+                        "model_type": "llm",
+                    },
+                    "sampler_config": {
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                }
+            }
+        },
+    )
+    saved = cfg.get_model_config("qwen")
+    assert saved is not None
+    assert saved["model_config_blocks"]["sampler_config"] == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+
+
+def test_get_model_config_omits_blocks_when_entry_has_none(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    _write(cfg, {"models": {"a": {"load_config": {"model_type": "llm"}}}})
+    saved = cfg.get_model_config("a")
+    assert saved is not None
+    assert "model_config_blocks" not in saved
+
+
 def test_get_model_load_config_injects_name_from_key(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     _write(cfg, {"models": {"real-name": {"load_config": {"model_type": "llm", "engine": "ovgenai", "device": "CPU", "model_path": "/p"}}}})
