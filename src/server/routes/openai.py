@@ -111,6 +111,67 @@ def _record_defaults(model_name: str) -> Dict[str, Any]:
     return defaults_for_record(record)
 
 
+def _build_timings(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """Map OpenArc engine metrics to the llama.cpp-compatible `timings` object.
+
+    The engine reports OpenVINO GenAI `PerfMetrics`: `ttft (s)` is the time to
+    the first token (prompt processing + first token), `tpot (ms)` is the mean
+    time per generated token, and `decode_throughput (tokens/s)` / `decode_duration
+    (s)` describe the generation phase. Token counts come from `input_token`,
+    `new_input_tokens` (tokens actually processed, excluding prefix-cache hits),
+    `prefix_cache_hit_tokens`, and `new_token`.
+
+    The result uses the llama.cpp field names so Open WebUI and other clients can
+    read prompt/predicted speed directly. Values are never `None` so streaming
+    clients that merge the dict stay safe.
+    """
+
+    def _num(key: str, default: float = 0.0) -> float:
+        value = metrics.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return default
+        return float(value)
+
+    # Prompt phase: `prompt_n` is the tokens processed this pass (cache hits are
+    # reported separately), matching llama.cpp where prompt_n + cache_n is the
+    # total context used.
+    cache_n = int(_num("prefix_cache_hit_tokens"))
+    input_token = _num("input_token")
+    new_input = _num("new_input_tokens") or max(input_token - cache_n, 0.0)
+    prompt_n = int(new_input)
+    # `ttft` is seconds; llama.cpp reports `prompt_ms` in milliseconds.
+    prompt_ms = _num("ttft (s)") * 1000.0
+    prompt_per_token_ms = prompt_ms / prompt_n if prompt_n > 0 else 0.0
+    prompt_per_second = 1000.0 / prompt_per_token_ms if prompt_per_token_ms > 0 else 0.0
+
+    # Generation phase: derive the total from the per-token time so
+    # predicted_n / predicted_ms * 1000 stays consistent with the reported speed.
+    predicted_n = int(_num("new_token"))
+    predicted_per_token_ms = _num("tpot (ms)")
+    predicted_ms = predicted_per_token_ms * predicted_n
+    if predicted_per_token_ms <= 0 and predicted_n > 0:
+        # No per-token metric: fall back to (generate duration - time to first token).
+        predicted_ms = max(_num("decode_duration (s)") * 1000.0 - prompt_ms, 0.0)
+        predicted_per_token_ms = predicted_ms / predicted_n
+    predicted_per_second = (
+        1000.0 / predicted_per_token_ms
+        if predicted_per_token_ms > 0
+        else _num("decode_throughput (tokens/s)")
+    )
+
+    return {
+        "cache_n": cache_n,
+        "prompt_n": prompt_n,
+        "prompt_ms": round(prompt_ms, 3),
+        "prompt_per_token_ms": round(prompt_per_token_ms, 3),
+        "prompt_per_second": round(prompt_per_second, 3),
+        "predicted_n": predicted_n,
+        "predicted_ms": round(predicted_ms, 3),
+        "predicted_per_token_ms": round(predicted_per_token_ms, 3),
+        "predicted_per_second": round(predicted_per_second, 3),
+    }
+
+
 def _prepend_system_instruction(messages: Any, instruction: str) -> Any:
     if not isinstance(messages, list):
         return messages
@@ -385,6 +446,7 @@ async def openai_chat_completions(
                             "finish_reason": finish_reason,
                         }
                     ],
+                    "timings": _build_timings(metrics_data or {}),
                     "usage": {
                         "prompt_tokens": prompt_tokens,
                         "completion_tokens": completion_tokens,
@@ -440,6 +502,7 @@ async def openai_chat_completions(
                     "completion_tokens": completion_tokens,
                     "total_tokens": total_tokens,
                 },
+                "timings": _build_timings(metrics),
                 "metrics": metrics,
             }
     except ValueError as exc:
@@ -550,6 +613,7 @@ async def openai_completions(request: OpenAICompletionRequest, raw_request: Requ
                             "finish_reason": "stop",
                         }
                     ],
+                    "timings": _build_timings(metrics_data or {}),
                     "usage": {
                         "prompt_tokens": prompt_tokens,
                         "completion_tokens": completion_tokens,
@@ -585,6 +649,7 @@ async def openai_completions(request: OpenAICompletionRequest, raw_request: Requ
                         "finish_reason": "stop",
                     }
                 ],
+                "timings": _build_timings(metrics),
                 "usage": {
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
