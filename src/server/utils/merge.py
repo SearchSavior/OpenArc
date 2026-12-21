@@ -96,6 +96,19 @@ def build_config(
     return contract(**allowed)
 
 
+def resolve_enable_thinking(generation_config: BaseModel) -> Any:
+    """Read the thinking flag from the *merged* generation config.
+
+    ``build_config`` layers config.yaml ``sampler_config`` defaults under the
+    request, so the route must derive ``enable_thinking`` from
+    ``generation_config.chat_template_kwargs`` rather than the raw request
+    kwargs; otherwise a model-level ``enable_thinking: false`` is ignored.
+    Defaults to ``True`` when the key is absent, matching thinking-on default.
+    """
+    chat_template_kwargs = getattr(generation_config, "chat_template_kwargs", None) or {}
+    return chat_template_kwargs.get("enable_thinking", True)
+
+
 def defaults_for_record(record: Any) -> Dict[str, Any]:
     """Resolve the config.yaml defaults that apply to a loaded ModelRecord.
 

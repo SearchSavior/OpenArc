@@ -215,6 +215,56 @@ def test_defaults_for_record_handles_empty_record() -> None:
     assert defaults_for_record(_record(ModelType.LLM)) == {}
 
 
+# ---- thinking resolution from the merged config (#220) ----
+
+
+def _merged_gen_config(defaults: Dict[str, Any], request_kwargs: Dict[str, Any] | None = None):
+    request: Dict[str, Any] = {}
+    if request_kwargs is not None:
+        request["chat_template_kwargs"] = request_kwargs
+    return build_config(
+        OVGenAI_GenConfig,
+        request=request,
+        defaults={"chat_template_kwargs": defaults} if defaults else {},
+    )
+
+
+def test_resolve_thinking_reads_false_from_sampler_default_220() -> None:
+    from src.server.utils.merge import resolve_enable_thinking
+
+    cfg = _merged_gen_config({"enable_thinking": False})
+    assert resolve_enable_thinking(cfg) is False
+
+
+def test_resolve_thinking_request_overrides_sampler_default_220() -> None:
+    from src.server.utils.merge import resolve_enable_thinking
+
+    cfg = _merged_gen_config(
+        {"enable_thinking": False}, request_kwargs={"enable_thinking": True}
+    )
+    assert resolve_enable_thinking(cfg) is True
+
+
+def test_resolve_thinking_defaults_to_true_when_unset_220() -> None:
+    from src.server.utils.merge import resolve_enable_thinking
+
+    cfg = _merged_gen_config({})
+    assert resolve_enable_thinking(cfg) is True
+
+
+def test_resolve_thinking_tool_choice_required_forces_false_220() -> None:
+    from src.server.utils.merge import resolve_enable_thinking
+
+    # The route applies setdefault(enable_thinking, False) to the request layer
+    # for required/dict tool_choice; layering must keep that override.
+    request_kwargs: Dict[str, Any] = {}
+    request_kwargs.setdefault("enable_thinking", False)
+    cfg = _merged_gen_config(
+        {"enable_thinking": True}, request_kwargs=request_kwargs
+    )
+    assert resolve_enable_thinking(cfg) is False
+
+
 # ---- end-to-end per-contract precedence ----
 
 
