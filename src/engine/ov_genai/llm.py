@@ -22,7 +22,7 @@ from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_Gen
 from src.server.model_registry import ModelRegistry
 from src.server.schemas.registration import ModelLoadConfig
 from src.engine.ov_genai.streamers import ensure_tool_call_parser, select_streamer
-from src.server.utils.chat import flatten_messages
+from src.server.utils.chat import apply_chat_template, flatten_messages
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,8 @@ class OVGenAI_LLM:
         returns:
             prompt_token_ids: 
         """
-        prompt_token_ids = self.encoder_tokenizer.apply_chat_template(
+        prompt_token_ids = apply_chat_template(
+            self.encoder_tokenizer,
             flatten_messages(messages),
             tools=tools,
             add_generation_prompt=True,
