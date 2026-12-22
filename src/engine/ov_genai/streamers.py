@@ -95,7 +95,12 @@ def ensure_tool_call_parser(gen_config: OVGenAI_GenConfig, load_config) -> None:
             gen_config.tool_call_parser = parser.value
 
 
-def select_streamer(tokenizer, gen_config: OVGenAI_GenConfig) -> StreamerBase:
+def select_streamer(
+    tokenizer,
+    gen_config: OVGenAI_GenConfig,
+    *,
+    prompt_opens_think: Optional[bool] = None,
+) -> StreamerBase:
     """Pick the streaming implementation for a generation request.
 
     Tool-call requests on qwen35 models stream through Qwen35ToolCallStreamer
@@ -110,7 +115,11 @@ def select_streamer(tokenizer, gen_config: OVGenAI_GenConfig) -> StreamerBase:
     """
     parser_name = getattr(gen_config, "tool_call_parser", None)
     if gen_config.tools and parser_name == "qwen35":
-        return qwen35_tool_parse.Qwen35ToolCallStreamer(tokenizer, gen_config)
+        if prompt_opens_think is None:
+            return qwen35_tool_parse.Qwen35ToolCallStreamer(tokenizer, gen_config)
+        return qwen35_tool_parse.Qwen35ToolCallStreamer(
+            tokenizer, gen_config, prompt_opens_think=prompt_opens_think
+        )
     if parser_name == "gemma4":
         thinking = True
         if getattr(gen_config, "chat_template_kwargs", None):
