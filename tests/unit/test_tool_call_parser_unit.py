@@ -750,6 +750,68 @@ def test_select_streamer_picks_tool_streamer_for_qwen35_tools(
     )
 
 
+def test_qwen35_streamer_translates_non_qwen35_boundary_token_ids() -> None:
+    """Qwen3-Coder uses vocab IDs 151657/151658 instead of Qwen3.5 248058/248059 (#221)."""
+    import numpy as np
+
+    class _FakeQwen3CoderTokenizer:
+        vocab = {
+            151657: qwen35.TOOL_OPEN,
+            151658: qwen35.TOOL_CLOSE,
+            100: (
+                "\n<function=get_weather>\n"
+                "<parameter=location>\nParis\n</parameter>\n"
+                "</function>\n"
+            ),
+        }
+        rev = {v: k for k, v in vocab.items()}
+
+        def encode(self, text: str):
+            return SimpleNamespace(
+                input_ids=SimpleNamespace(data=np.array([[self.rev[text]]]))
+            )
+
+        def decode(self, ids: List[int]) -> str:
+            return "".join(self.vocab[i] for i in ids)
+
+    gen_config = SimpleNamespace(chat_template_kwargs={})
+    streamer = qwen35.Qwen35ToolCallStreamer(
+        _FakeQwen3CoderTokenizer(),
+        gen_config,
+        prompt_opens_think=qwen35.prompt_opens_think("<|im_start|>assistant\n"),
+    )
+    for tid in (151657, 100, 151658):
+        streamer.write(tid)
+    streamer.end()
+
+    deltas: List[Dict[str, Any]] = []
+    while not streamer.text_queue.empty():
+        item = streamer.text_queue.get_nowait()
+        if isinstance(item, dict) and "chat_delta" in item:
+            deltas.extend(item["chat_delta"])
+
+    assert not any("reasoning_content" in d for d in deltas)
+    assert len(streamer.tool_parser.completed_calls) == 1
+    call = streamer.tool_parser.completed_calls[0]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"location": "Paris"}
+
+
+def test_prompt_opens_think_helper() -> None:
+    assert qwen35.prompt_opens_think("<|im_start|>assistant\n<think>\n") is True
+    assert (
+        qwen35.prompt_opens_think("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        is False
+    )
+    assert qwen35.prompt_opens_think("<|im_start|>assistant\n") is False
+    assert (
+        qwen35.prompt_opens_think(
+            "<think>prior</think><|im_start|>user\nhi<|im_start|>assistant\n"
+        )
+        is False
+    )
+
+
 # ---- unset tool_call_parser ----
 
 
