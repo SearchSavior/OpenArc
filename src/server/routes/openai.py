@@ -35,7 +35,8 @@ from src.server.schemas.modeling.contract_qwen3tts import (
     OV_Qwen3TTSVoiceDesign,
 )
 from src.server.schemas.modeling.contract_whisper import OVGenAI_WhisperGenConfig
-from src.server.schemas.registration import ModelLoadConfig, ModelType, ModelUnloadConfig
+from src.engine.openvino.model_type import is_arc_model_type
+from src.server.schemas.registration import EngineType, ModelLoadConfig, ModelType, ModelUnloadConfig
 from src.server.schemas.requests_internal import OpenArcBenchRequest
 from src.server.schemas.requests_openai import (
     EmbeddingsRequest,
@@ -68,6 +69,11 @@ _TOOL_PARSERS = {
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _GENERATED_IMAGE_DIR = _PROJECT_ROOT / "output"
+
+
+def _engine_parses_output(record) -> bool:
+    """Engines that cut their output into reasoning / content / tool_calls themselves (no tool_call_parser)."""
+    return getattr(record, "engine", None) == EngineType.OPENVINO and is_arc_model_type(getattr(record, "model_type", None))
 
 
 def _generated_image_path(model_name: str) -> Path:
@@ -283,6 +289,7 @@ async def openai_chat_completions(
         logger.info(f'"{request.model}" request received')
 
         tool_parser_name = None
+        engine_parses = False
         async with _registry._lock:
             for record in _registry._models.values():
                 if record.model_name == request.model:
@@ -290,9 +297,13 @@ async def openai_chat_completions(
                     # parser registry below is keyed by its string value.
                     parser_enum = record.tool_call_parser
                     tool_parser_name = parser_enum.value if parser_enum else None
+                    engine_parses = _engine_parses_output(record)
                     break
+        if engine_parses:
+            # The engine buckets its own output on the ids of the architecture's vocab enum.
+            tool_parser_name = None
 
-        if tool_parser_name is None and request.tools:
+        if tool_parser_name is None and request.tools and not engine_parses:
             raise ValueError(
                 f"Model '{request.model}' has no tool_call_parser configured; "
                 "set one under load_config in config.yaml (tool_call_parser: qwen35|hermes|gemma4|museglimmer')"
@@ -468,6 +479,22 @@ async def openai_chat_completions(
             prompt_tokens = metrics.get("input_token", 0)
             completion_tokens = metrics.get("new_token", 0)
             total_tokens = metrics.get("total_token", prompt_tokens + completion_tokens)
+
+            if result.get("message") is not None:
+                parsed = result["message"]
+                return {
+                    "id": request_id,
+                    "object": "chat.completion",
+                    "created": created_ts,
+                    "model": model_name,
+                    "choices": [{"index": 0, "message": parsed["message"], "finish_reason": parsed.get("finish_reason", "stop")}],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                    },
+                    "metrics": metrics,
+                }
 
             if parser_module is not None:
                 reasoning_text, content_text, tool_calls = parser_module.parse_generation(
