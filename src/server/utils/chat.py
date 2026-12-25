@@ -5,6 +5,21 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Iterable, List
 
+from jinja2.defaults import DEFAULT_FILTERS
+
+
+class ChatTemplateError(ValueError):
+    """The model's chat template cannot render the request's messages: a request error, not a model failure."""
+
+
+def _from_json(value: Any) -> Any:
+    return json.loads(value) if isinstance(value, str) else value
+
+
+# Chat templates exported for OpenVINO GenAI use its `from_json` filter, which transformers lacks.
+# transformers builds the Jinja environment itself, but every environment starts with these defaults.
+DEFAULT_FILTERS.setdefault("from_json", _from_json)
+
 
 def _iter_text_fragments(node: Any) -> Iterable[str]:
     if node is None:
@@ -91,3 +106,9 @@ def flatten_messages(messages: List[Dict[str, Any]] | None) -> List[Dict[str, An
         out.append(item)
     return out
 
+
+def apply_chat_template(tokenizer: Any, messages: List[Dict[str, Any]], **kwargs: Any) -> Any:
+    try:
+        return tokenizer.apply_chat_template(messages, **kwargs)
+    except Exception as exc:
+        raise ChatTemplateError(f"Could not apply the chat template: {exc}") from exc

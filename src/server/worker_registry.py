@@ -30,6 +30,7 @@ from src.server.schemas.modeling.contract_optimum_rerank import RerankerConfig
 from src.server.schemas.modeling.contract_ovgenai_diffusion import OVGenAI_DiffusionGenConfig
 from src.server.model_registry import ModelRecord, ModelRegistry
 from src.server.schemas.registration import ModelType
+from src.server.utils.chat import ChatTemplateError
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,11 @@ class InferWorker:
                 if metrics is not None:
                     await packet.stream_queue.put({"metrics": metrics})
                 await packet.stream_queue.put(None)
+        except ChatTemplateError as e:
+            logger.warning(f"LLM request rejected: {e}")
+            packet.request_error = e
+            if packet.gen_config.stream:
+                await _signal_stream_error(packet, e)
         except Exception as e:
             logger.error("LLM inference failed!", exc_info=True)
             _mark_inference_error(packet, e)
@@ -197,6 +203,11 @@ class InferWorker:
                 if metrics is not None:
                     await packet.stream_queue.put({"metrics": metrics})
                 await packet.stream_queue.put(None)
+        except ChatTemplateError as e:
+            logger.warning(f"VLM request rejected: {e}")
+            packet.request_error = e
+            if packet.gen_config.stream:
+                await _signal_stream_error(packet, e)
         except Exception as e:
             logger.error("VLM inference failed!", exc_info=True)
             _mark_inference_error(packet, e)
