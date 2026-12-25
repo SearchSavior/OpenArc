@@ -22,6 +22,7 @@ from src.server.schemas.modeling.contract_ovgenai_llm_and_vlm import OVGenAI_Gen
 from src.server.model_registry import ModelRegistry
 from src.server.schemas.registration import ModelLoadConfig
 from src.engine.ov_genai.streamers import ensure_tool_call_parser, select_streamer
+from src.engine.ov_genai.tool_parse import qwen35 as qwen35_tool_parse
 from src.server.utils.chat import apply_chat_template, flatten_messages
 
 logger = logging.getLogger(__name__)
@@ -131,12 +132,7 @@ class OVGenAI_LLM:
         ensure_tool_call_parser(gen_config, self.load_config)
         generation_kwargs = self.create_generation_config(gen_config)
         decoder_tokenizer = self.model.get_tokenizer()
-        streamer = select_streamer(decoder_tokenizer, gen_config)
-        
-        # Track active request and streamer for cancellation
-        self._active_request_id = gen_config.request_id
-        self._active_streamer = streamer
-        
+
         # Support both chat messages and raw prompts
         if gen_config.prompt:
             # Direct tokenization for raw text (used by /v1/completions endpoint)
@@ -144,6 +140,25 @@ class OVGenAI_LLM:
         else:
             # Chat template tokenization for messages (used by /v1/chat/completions endpoint)
             prompt_token_ids = self.prepare_inputs(gen_config.messages, gen_config.tools, gen_config.chat_template_kwargs)
+
+        opens_think: Optional[bool] = None
+        if gen_config.tools and getattr(gen_config, "tool_call_parser", None) == "qwen35":
+            rendered_prompt = (
+                gen_config.prompt
+                if gen_config.prompt
+                else self.encoder_tokenizer.decode(
+                    prompt_token_ids.data[0].tolist(), skip_special_tokens=False
+                )
+            )
+            opens_think = qwen35_tool_parse.prompt_opens_think(rendered_prompt)
+
+        streamer = select_streamer(
+            decoder_tokenizer, gen_config, prompt_opens_think=opens_think
+        )
+
+        # Track active request and streamer for cancellation
+        self._active_request_id = gen_config.request_id
+        self._active_streamer = streamer
 
         # DEBUG: Log what we're about to send
         logger.error(f"[DEBUG] draft_model_loaded: {getattr(self, 'draft_model_loaded', False)}")

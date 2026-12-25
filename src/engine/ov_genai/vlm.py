@@ -31,6 +31,7 @@ from src.server.schemas.registration import ModelLoadConfig
 from src.engine.ov_genai.streamers import ensure_tool_call_parser, select_streamer
 from src.engine.ov_genai.tool_parse.gemma4 import Gemma4ToolCallStreamer
 from src.engine.ov_genai.tool_parse.museglimmer import MuseGlimmerToolCallStreamer
+from src.engine.ov_genai.tool_parse import qwen35 as qwen35_tool_parse
 
 logger = logging.getLogger(__name__)
 
@@ -260,13 +261,19 @@ class OVGenAI_VLM:
         logger.error(f"[DEBUG] generation_kwargs.assistant_confidence_threshold: {getattr(generation_kwargs, 'assistant_confidence_threshold', 'NOT SET')}")
 
         decoder_tokenizer = self.model_path.get_tokenizer()
-        streamer = select_streamer(decoder_tokenizer, gen_config)
-        
+        prompt, ov_images = self._resolve_prompt_and_images(gen_config)
+
+        opens_think: Optional[bool] = None
+        if gen_config.tools and getattr(gen_config, "tool_call_parser", None) == "qwen35":
+            opens_think = qwen35_tool_parse.prompt_opens_think(prompt)
+
+        streamer = select_streamer(
+            decoder_tokenizer, gen_config, prompt_opens_think=opens_think
+        )
+
         # Track active request and streamer for cancellation
         self._active_request_id = gen_config.request_id
         self._active_streamer = streamer
-        
-        prompt, ov_images = self._resolve_prompt_and_images(gen_config)
 
         async def _run_generation():
             try:

@@ -532,6 +532,14 @@ class QwenXMLToolParser(IncrementalParser):
             self._frag({"index": self._cur_index, "function": {"arguments": '"'}})
 
 
+def prompt_opens_think(prompt: str) -> bool:
+    """Return True when the rendered prompt ends inside an unclosed <think> block."""
+    last_open = prompt.rfind(THINK_OPEN)
+    if last_open == -1:
+        return False
+    return last_open > prompt.rfind(THINK_CLOSE)
+
+
 class Qwen35ToolCallStreamer(StreamerBase):
     """Engine streamer for qwen35 tool requests.
 
@@ -547,24 +555,36 @@ class Qwen35ToolCallStreamer(StreamerBase):
     distinguish them from metrics/error dicts.
     """
 
-    def __init__(self, tokenizer, gen_config):
+    def __init__(
+        self,
+        tokenizer,
+        gen_config,
+        *,
+        prompt_opens_think: Optional[bool] = None,
+    ):
         super().__init__()
         # enable_thinking=True -> the chat template injects the opening think
         # tag into the prompt, so the stream starts inside a think block.
-        # With enable_thinking=False the keep-splitter is disabled entirely.
+        # With enable_thinking=False (or templates like Qwen3-Coder that never
+        # open a <think> block) the reasoning splitter is disabled.
         thinking = True
         if getattr(gen_config, "chat_template_kwargs", None):
             thinking = bool(gen_config.chat_template_kwargs.get("enable_thinking", True))
+        if prompt_opens_think is not None:
+            thinking = thinking and prompt_opens_think
         self._reasoning = ReasoningSplitter(enabled=thinking)
         self.tool_parser = QwenXMLToolParser()
         self.tool_parser.on_fragment = self._collect_fragment
         self._fragments: List[Dict[str, Any]] = []
         self.tokenizer = tokenizer
-        self._wrapper_ids: Dict[int, str] = {}
+        # Map this tokenizer's tag token ID -> (tag text, canonical Qwen3.5 ID).
+        # Models with a different vocab (e.g. Qwen3-Coder: 151657/151658) use
+        # different IDs for the same boundary tags; identity mapping for Qwen3.5.
+        self._wrapper_ids: Dict[int, Tuple[str, int]] = {}
         for tag, tag_id in ((TOOL_OPEN, TOOL_OPEN_ID), (TOOL_CLOSE, TOOL_CLOSE_ID)):
             ids = tokenizer.encode(tag).input_ids.data.tolist()[0]
             if len(ids) == 1:
-                self._wrapper_ids[ids[0]] = tag
+                self._wrapper_ids[ids[0]] = (tag, tag_id)
         self.tokens_cache: List[int] = []
         self.last_print_len = 0
         self.text_queue: "asyncio.Queue" = asyncio.Queue()
@@ -629,10 +649,11 @@ class Qwen35ToolCallStreamer(StreamerBase):
             return StreamingStatus.CANCEL
         ids = token if isinstance(token, list) else [token]
         for tid in ids:
-            tag = self._wrapper_ids.get(int(tid))
-            if tag is not None:
+            wrapper = self._wrapper_ids.get(int(tid))
+            if wrapper is not None:
+                tag, canonical_id = wrapper
                 self._flush_text()
-                self._process_delta(tag, [int(tid)])
+                self._process_delta(tag, [canonical_id])
             else:
                 self.tokens_cache.append(int(tid))
                 self._decode_available()
