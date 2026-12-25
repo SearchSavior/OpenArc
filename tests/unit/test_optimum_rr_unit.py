@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import torch
 import pytest  # type: ignore[import]
+from transformers import Qwen2Tokenizer, Qwen3Config, Qwen3ForCausalLM
+from transformers.convert_slow_tokenizer import bytes_to_unicode
 
 import src.engine.optimum.optimum_rr as rr_module
 from src.engine.optimum.optimum_rr import Optimum_RR
@@ -134,11 +136,67 @@ def test_load_model_initializes_pipeline(monkeypatch: pytest.MonkeyPatch, load_c
         use_cache=False,
         ov_config=load_config.runtime_config,
     )
-    rr_module.AutoTokenizer.from_pretrained.assert_called_once_with(load_config.model_path)
+    rr_module.AutoTokenizer.from_pretrained.assert_called_once_with(load_config.model_path, padding_side="left")
     assert rr.model is model_instance
     assert rr.tokenizer is tokenizer_instance
     assert rr.token_true_id == 1
     assert rr.token_false_id == 0
+
+
+def _load_tiny_reranker(monkeypatch: pytest.MonkeyPatch, model_path) -> Optimum_RR:
+    """Run the real load_model() on a tiny Qwen tokenizer and a random Qwen3 model."""
+    vocab = [*bytes_to_unicode().values(), "ye", "yes", "no", "<|endoftext|>"]
+    Qwen2Tokenizer(
+        vocab={token: i for i, token in enumerate(vocab)},
+        merges=[("y", "e"), ("ye", "s"), ("n", "o")],
+    ).save_pretrained(model_path)
+
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=len(vocab),
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            initializer_range=0.5,  # spreads the scores, so that a wrong position shows
+        )
+    ).eval()
+    monkeypatch.setattr(rr_module.OVModelForCausalLM, "from_pretrained", MagicMock(return_value=model))
+
+    config = ModelLoadConfig(
+        model_path=str(model_path),
+        model_name="tiny-rerank",
+        model_type=ModelType.RERANK,
+        engine=EngineType.OV_OPTIMUM,
+        device="CPU",
+        runtime_config={},
+    )
+    rr = Optimum_RR(config)
+    rr.load_model(config)
+    return rr
+
+
+def _scores(rr: Optimum_RR, documents: list[str]) -> dict[str, float]:
+    async def _run():
+        return [item async for item in rr.generate_rerankings(RerankerConfig(query="capital", documents=documents))]
+
+    with torch.no_grad():
+        ranked = asyncio.run(_run())[0]
+    return {item["doc"]: item["score"] for item in ranked}
+
+
+def test_score_does_not_depend_on_the_other_documents(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    rr = _load_tiny_reranker(monkeypatch, tmp_path)
+    documents = ["Paris", "Berlin is a city in Germany.", "A much longer document about rivers and lakes. " * 4]
+
+    alone = {}
+    for doc in documents:
+        alone.update(_scores(rr, [doc]))
+
+    assert _scores(rr, documents) == pytest.approx(alone, abs=1e-4)
 
 
 def test_unload_model_resets_state(monkeypatch: pytest.MonkeyPatch, load_config: ModelLoadConfig) -> None:
