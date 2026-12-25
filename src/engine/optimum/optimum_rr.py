@@ -83,7 +83,8 @@ class Optimum_RR:
         self.model = OVModelForCausalLM.from_pretrained(loader.model_path,
             **from_pretrained_kwargs)
 
-        self.tokenizer = AutoTokenizer.from_pretrained(loader.model_path)
+        # compute_logits() reads the last position of every row, so the padding must be on the left.
+        self.tokenizer = AutoTokenizer.from_pretrained(loader.model_path, padding_side="left")
         self.token_false_id = self.tokenizer.convert_tokens_to_ids("no")
         self.token_true_id = self.tokenizer.convert_tokens_to_ids("yes")
         logging.info(f"Model loaded successfully: {loader.model_name}")
